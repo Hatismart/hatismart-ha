@@ -92,6 +92,13 @@ def _tool_results(results: list) -> list:
     return out
 
 
+def _persona(request, user) -> str:
+    """Vai quản gia: hồ sơ lưu trong cầu (quản trị đặt trong app); chưa đặt thì dùng mặc định."""
+    from . import _data, quan_gia
+    d = _data(request)
+    return quan_gia.loi_nhac((d.config.get("quan_gia") if d else None), user.name if user else "")
+
+
 class AIChatView(HomeAssistantView):
     url = "/api/hatismart/ai/chat"
     name = "api:hatismart:ai_chat"
@@ -149,6 +156,7 @@ class AIChatView(HomeAssistantView):
             "max_tokens": MAX_TOKENS,
             "system": [
                 {"type": "text", "text": p["system"]},
+                {"type": "text", "text": _persona(request, user)},
                 {"type": "text", "text": f"<thiet_bi>\n{context}\n</thiet_bi>", "cache_control": {"type": "ephemeral"}},
             ],
             "tools": p["tools"],
