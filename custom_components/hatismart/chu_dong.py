@@ -240,7 +240,8 @@ class ChuDong:
         item = {"id": nid, "time": time.time(), "category": CATEGORY, "level": muc, "title": p.get("ten") or "Quản gia",
                 "message": ("(Tin thử) " if thu else "") + chung, "icon": "quan-gia",
                 "actions": [{"title": h["title"], "url": f"hatismart://quan-gia/{nid}/{h['id']}"} for h in hanh_dong],
-                "extra": {"quy_tac": qid, "nut": nut}}
+                "extra": {"quy_tac": qid, "nut": nut,
+                          "entity_ids": (kiem or ([khoa] if "." in (khoa or "") else []))[:20]}}
         log = self.hass.data.get(notify_log.KEY)
         if log is not None:
             await log.add(item)
