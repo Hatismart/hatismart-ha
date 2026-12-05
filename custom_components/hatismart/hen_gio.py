@@ -29,7 +29,7 @@ KEY = f"{DOMAIN}_hen_gio"
 MAX_GIAY = 7 * 86400
 MAX_CHO = 50
 TRE_TOI_DA = 600
-MIEN = {"light", "switch", "fan", "climate", "cover", "media_player", "scene", "script", "input_boolean", "humidifier",
+MIEN = {"wiim", "light", "switch", "fan", "climate", "cover", "media_player", "scene", "script", "input_boolean", "humidifier",
         "water_heater", "vacuum", "siren", "homeassistant"}
 CAM = {("lock", "unlock"), ("lock", "open"), ("alarm_control_panel", "alarm_disarm"), ("cover", "open_cover_tilt")}
 
