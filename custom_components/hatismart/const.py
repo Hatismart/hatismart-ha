@@ -1,3 +1,3 @@
 DOMAIN = "hatismart"
-VERSION = "1.15.0"
+VERSION = "1.16.0"
 STORAGE_KEY = "hatismart"
