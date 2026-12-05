@@ -167,7 +167,13 @@ async def async_setup(hass: HomeAssistant) -> None:
             if nut:
                 pdata["actions"] = nut
                 item.setdefault("extra", {})["nut"] = nut
-        for t in data.get("targets") or []:
+        targets = data.get("targets") or []
+        if not targets:
+            # không ghi máy nhận (kịch bản quản gia tạo) → mọi điện thoại cài Hatismart Pro của nhà
+            from . import chu_dong
+            cd = hass.data.get(chu_dong.KEY)
+            targets = ["notify." + m["dich_vu"] for m in (cd.may_nhan() if cd else [])]
+        for t in targets:
             dom, _, svc = str(t).partition(".")
             if dom != "notify" or not svc or not hass.services.has_service("notify", svc):
                 continue
