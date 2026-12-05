@@ -79,7 +79,8 @@ SW_CAM = {"frigate", "synology_dsm", "sonos", "adaptive_lighting", "unifi", "uni
 # switch có tên chứa các từ này chỉ tắt khi chủ nhà tự chọn
 SW_TU_BAO_VE = ("nguon", "cua", "khoa", "camera", "an ninh", "bao dong", "tu lanh", "bom", "modem", "wifi", "router", "server",
                 "nas", "home mode", "child lock", "invert", "coi", "siren", "alarm", "van ", "valve", "record", "detect",
-                "snapshot", "motion", "mode", "lock", "pump", "fridge", "gate", "garage", "be ca", "nong lanh")
+                "snapshot", "motion", "mode", "lock", "pump", "fridge", "gate", "garage", "be ca", "nong lanh",
+                "output", "plc", "logo", "modbus")
 MO_VAN = {"gas": ("van gas", "gas valve"), "water": ("van nuoc", "water valve", "van tong")}
 DANG_TAT = {"off", "unavailable", "unknown", "idle", "standby", "paused", "closed"}
 
