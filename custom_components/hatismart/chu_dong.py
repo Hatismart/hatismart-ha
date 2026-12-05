@@ -11,8 +11,18 @@ Quy tắc giai đoạn 1:
   chua_bat_an_ninh  đến giờ (mặc định 23:00) mà chưa khu vực an ninh nào bật → nhắc
   pin_yeu           cảm biến pin dưới ngưỡng → gộp 1 tin lúc 9:00 (mỗi cảm biến nhắc lại sau 7 ngày)
 
+  nut_an_ninh       thêm nút vào tin an ninh (hatismart.notify category "an-ninh"): Xem camera, Bật còi, Tắt còi, Người nhà
+                    (không phụ thuộc công tắc tổng — chỉ thêm nút, không gửi thêm tin)
+
 Chống làm phiền: giờ yên tĩnh (trừ khẩn cấp, cửa mở lâu, chưa bật an ninh), mỗi chuyện chỉ báo một lần,
-tối đa 20 tin thường / ngày. Không bao giờ có nút mở khoá cửa hay tắt an ninh.
+tối đa 20 tin thường / ngày. Tin khẩn chưa ai bấm "Đã kiểm tra" và cảm biến còn báo → nhắc lại sau 3 phút (tối đa 2 lần).
+
+Nút chỉ làm theo hướng an toàn (đóng van, tắt điện, bật/tắt còi). Không có nút mở khoá / mở van / tắt an ninh.
+Nút nhạy cảm (tắt còi, người nhà bỏ qua) gắn "auth" → iPhone bắt Face ID trước khi chạy, kể cả trên màn hình khoá.
+
+Tắt khi đi vắng: nếu chủ nhà đã chọn danh sách (tat_duoc, app gửi theo phòng) thì chỉ tắt đúng danh sách; chưa chọn thì
+tự lọc: đèn, điều hoà, quạt, loa đang phát + công tắc là "đồ điện" (bỏ switch cài đặt, camera/an ninh/loa/ánh sáng tự động,
+tên có nguồn/cửa/khoá/camera/bơm/tủ lạnh/modem…, kênh "all").
 
 GET  /api/hatismart/quan-gia/chu-dong          → cài đặt + danh sách quy tắc + máy nhận (mọi người dùng)
 POST /api/hatismart/quan-gia/chu-dong          → lưu cài đặt (quản trị)
@@ -53,6 +63,7 @@ QUY_TAC = {
     "dieu_hoa_cua_mo": {"ten": "Điều hoà bật mà cửa mở", "mo_ta": "Cùng phòng, cửa mở quá số phút", "bat": True, "phut": 5},
     "chua_bat_an_ninh": {"ten": "Tối muộn chưa bật an ninh", "mo_ta": "Nhắc vào giờ đặt", "bat": True, "gio": "23:00"},
     "pin_yeu": {"ten": "Cảm biến sắp hết pin", "mo_ta": "Gộp một tin buổi sáng", "bat": True, "nguong": 20, "gio": "09:00"},
+    "nut_an_ninh": {"ten": "Nút xử lý trên tin an ninh", "mo_ta": "Xem camera, bật/tắt còi, báo là người nhà", "bat": True},
 }
 KHONG_IM_LANG = {"khan_cap", "cua_mo_lau", "chua_bat_an_ninh"}
 MAC_DINH = {"bat": False, "im_lang": {"tu": "23:30", "den": "06:00"}, "quy_tac": {}}
@@ -60,9 +71,23 @@ MAC_DINH = {"bat": False, "im_lang": {"tu": "23:30", "den": "06:00"}, "quy_tac":
 DC_KHAN = {"smoke": "phát hiện khói", "gas": "phát hiện rò gas", "carbon_monoxide": "phát hiện khí CO",
            "moisture": "phát hiện rò nước", "safety": "báo không an toàn"}
 DC_CUA = {"door", "window", "garage_door", "opening"}
-TAT_DUOC = ("light", "climate", "fan", "media_player")
-TEN_LOAI = {"light": "đèn", "climate": "điều hoà", "fan": "quạt", "media_player": "loa/TV"}
+TAT_DUOC = ("light", "climate", "fan", "media_player", "switch")
+TEN_LOAI = {"light": "đèn", "climate": "điều hoà", "fan": "quạt", "media_player": "loa/TV", "switch": "công tắc"}
+# switch thuộc các tích hợp này là cài đặt / an ninh / camera — không bao giờ tự tắt
+SW_CAM = {"frigate", "synology_dsm", "sonos", "adaptive_lighting", "unifi", "unifiprotect", "reolink", "onvif", "tapo_control",
+          "alarmo", "hacs", "backup", "mobile_app", "automation", "scheduler", "wled", "esphome_dashboard", "hassio"}
+# switch có tên chứa các từ này chỉ tắt khi chủ nhà tự chọn
+SW_TU_BAO_VE = ("nguon", "cua", "khoa", "camera", "an ninh", "bao dong", "tu lanh", "bom", "modem", "wifi", "router", "server",
+                "nas", "home mode", "child lock", "invert", "coi", "siren", "alarm", "van ", "valve", "record", "detect",
+                "snapshot", "motion", "mode", "lock", "pump", "fridge", "gate", "garage", "be ca", "nong lanh")
+MO_VAN = {"gas": ("van gas", "gas valve"), "water": ("van nuoc", "water valve", "van tong")}
 DANG_TAT = {"off", "unavailable", "unknown", "idle", "standby", "paused", "closed"}
+
+
+def _fold(t: str) -> str:
+    import unicodedata
+    t = str(t or "").replace("đ", "d").replace("Đ", "D")
+    return "".join(c for c in unicodedata.normalize("NFD", t) if unicodedata.category(c) != "Mn").lower().replace("_", " ")
 
 
 def _gio(s, mac_dinh: str) -> tuple[int, int]:
@@ -99,6 +124,9 @@ def kiem_cai_dat(body: dict) -> dict:
             h, m = _gio(q.get("gio"), mau["gio"])
             r["gio"] = f"{h:02d}:{m:02d}"
         out["quy_tac"][qid] = r
+    td = body.get("tat_duoc")
+    if isinstance(td, list):
+        out["tat_duoc"] = sorted({str(e) for e in td if isinstance(e, str) and e.split(".")[0] in TAT_DUOC and len(e) < 120})[:400]
     return out
 
 
@@ -156,7 +184,7 @@ class ChuDong:
         return {**quan_gia.MAC_DINH, **((d.config.get("quan_gia") if d else None) or {})}
 
     # ---------- máy nhận ----------
-    def may_nhan(self, user_id: str | None = None) -> list[dict]:
+    def may_nhan(self, user_id: str | None = None, tru: str | None = None) -> list[dict]:
         """Điện thoại cài app Hatismart Pro đã đăng ký thông báo với HA (integration mobile_app)."""
         out = []
         for e in self.hass.config_entries.async_entries("mobile_app"):
@@ -167,6 +195,8 @@ class ChuDong:
             if not self.hass.services.has_service("notify", svc):
                 continue
             if user_id and data.get("user_id") != user_id:
+                continue
+            if tru and data.get("user_id") == tru:
                 continue
             out.append({"dich_vu": svc, "ten_may": data.get("device_name") or "", "user_id": data.get("user_id")})
         return out
@@ -188,7 +218,7 @@ class ChuDong:
         return (s <= cur < e) if s < e else (cur >= s or cur < e)
 
     async def gui(self, qid: str, noi_dung, *, hanh_dong: list[dict] | None = None, kiem: list[str] | None = None,
-                  muc: str = "time-sensitive", user_id: str | None = None, thu: bool = False) -> str | None:
+                  muc: str = "time-sensitive", user_id: str | None = None, thu: bool = False, khoa: str = "") -> str | None:
         """noi_dung: hàm (goi, xung) → câu nhắn, để gọi đúng từng người. hanh_dong: [{id, title, loai, ...}]."""
         from . import notify_log
 
@@ -203,7 +233,8 @@ class ChuDong:
         xung = p.get("xung") or "em"
         nid = secrets.token_hex(6)
         hanh_dong = hanh_dong or []
-        nut = [{"action": h["id"], "title": h["title"], **({"fg": True} if h.get("loai") == "mo_app" else {})} for h in hanh_dong]
+        nut = [{"action": h["id"], "title": h["title"], **({"fg": True} if h.get("loai") == "mo_app" else {}),
+                **({"auth": True} if h.get("auth") else {}), **({"url": h["url"]} if h.get("url") else {})} for h in hanh_dong]
         chung = noi_dung(p.get("goi_mac_dinh") or "anh/chị", xung)
         item = {"id": nid, "time": time.time(), "category": CATEGORY, "level": muc, "title": p.get("ten") or "Quản gia",
                 "message": ("(Tin thử) " if thu else "") + chung, "icon": "quan-gia",
@@ -214,7 +245,7 @@ class ChuDong:
             await log.add(item)
         if hanh_dong:
             self.hoi[nid] = {"luc": time.time(), "quy_tac": qid, "kiem": kiem or [], "hanh_dong": {h["id"]: h for h in hanh_dong},
-                             "noi_dung": chung, "muc": muc}
+                             "noi_dung": chung, "muc": muc, "khoa": khoa}
             self._save()
         push = {"interruption-level": muc}
         if muc == "critical":
@@ -252,16 +283,99 @@ class ChuDong:
         return [s for s in self.hass.states.async_all("automation")
                 if str(s.attributes.get("id") or "").startswith("hatismart_security_")]
 
-    def _dang_bat(self) -> list:
+    def _sw_ok(self, s, tu_chon: bool = False) -> bool:
+        """switch có phải "đồ điện" tắt được khi đi vắng không. tu_chon = chủ nhà đã chọn → chỉ chặn loại cấm hẳn."""
+        ent = er.async_get(self.hass).async_get(s.entity_id)
+        if ent and (ent.entity_category is not None or ent.platform in SW_CAM):
+            return False
+        if tu_chon:
+            return True
+        t = " " + _fold(s.attributes.get("friendly_name") or s.entity_id) + " " + _fold(s.entity_id.split(".", 1)[1]) + " "
+        if t.rstrip().endswith(" all") or " all " in t:
+            return False
+        return not any((" " + k) in t for k in SW_TU_BAO_VE)
+
+    def goi_y_tat(self) -> list[str]:
+        """Thiết bị cầu tự cho phép tắt khi đi vắng (app dùng làm lựa chọn sẵn)."""
         out = []
         for dom in TAT_DUOC:
             for s in self.hass.states.async_all(dom):
-                if s.state in DANG_TAT:
-                    continue
-                if dom == "media_player" and s.state not in ("playing", "on"):
-                    continue
-                out.append(s)
+                if dom != "switch" or self._sw_ok(s):
+                    out.append(s.entity_id)
         return out
+
+    def _dang_bat(self) -> list:
+        ds = self.cai_dat.get("tat_duoc")
+        if ds is not None:
+            cand = [s for e in ds if (s := self.hass.states.get(e)) is not None]
+        else:
+            cand = [s for dom in TAT_DUOC for s in self.hass.states.async_all(dom)]
+        out = []
+        for s in cand:
+            dom = s.entity_id.split(".")[0]
+            if s.state in DANG_TAT or (dom == "media_player" and s.state not in ("playing", "on")):
+                continue
+            if dom == "switch" and not self._sw_ok(s, tu_chon=ds is not None):
+                continue
+            out.append(s)
+        return out
+
+    # ---------- thiết bị an toàn: còi, van ----------
+    def _coi(self) -> list[str]:
+        out = [s.entity_id for s in self.hass.states.async_all("siren") if s.state != "unavailable"]
+        for s in self.hass.states.async_all("switch"):
+            t = " " + _fold(s.attributes.get("friendly_name") or s.entity_id) + " "
+            if s.state != "unavailable" and (" coi " in t or "siren" in t):
+                out.append(s.entity_id)
+        return out
+
+    def _van(self, loai: str) -> list[str]:
+        out = []
+        for s in self.hass.states.async_all("valve"):
+            t = _fold(s.attributes.get("friendly_name") or s.entity_id)
+            if s.state != "unavailable" and (s.attributes.get("device_class") == loai or any(k in t for k in MO_VAN[loai])):
+                out.append(s.entity_id)
+        for s in self.hass.states.async_all("switch"):
+            t = _fold(s.attributes.get("friendly_name") or s.entity_id)
+            if s.state != "unavailable" and any(k in t for k in MO_VAN[loai]):
+                out.append(s.entity_id)
+        return out
+
+    def _nut_khan(self, dc: str) -> list[dict]:
+        nut = []
+        if dc in ("gas", "moisture"):
+            v = self._van("gas" if dc == "gas" else "water")
+            if v:
+                nut.append({"id": "dong_van", "title": "Đóng van gas" if dc == "gas" else "Đóng van nước", "loai": "dong_van", "entities": v})
+        coi = self._coi()
+        if coi and dc != "moisture":
+            nut.append({"id": "tat_coi", "title": "Tắt còi", "loai": "tat", "entities": coi, "auth": True})
+        if dc in ("smoke", "gas", "carbon_monoxide"):
+            nut.append({"id": "goi_114", "title": "Gọi 114", "loai": "mo_app", "url": "tel:114"})
+        else:
+            nut.append({"id": "xem_cam", "title": "Xem camera", "loai": "mo_app", "url": "hatismart://cameras"})
+        nut.append({"id": "an_toan", "title": "Đã kiểm tra, an toàn", "loai": "an_toan"})
+        return nut[:4]
+
+    def nut_an_ninh(self, nid: str, item: dict) -> list[dict]:
+        """Gắn nút cho một tin an ninh do hatismart.notify gửi (gọi từ notify_log). Trả danh sách nút cho gói đẩy."""
+        q = self.cai_dat["quy_tac"].get("nut_an_ninh") or {}
+        if not q.get("bat"):
+            return []
+        cam = item.get("camera")
+        hd = [{"id": "xem_cam", "title": "Xem camera", "loai": "mo_app",
+               "url": f"hatismart://camera-ai/{cam}" if cam else "hatismart://cameras"}]
+        coi = self._coi()
+        if coi:
+            hd.append({"id": "bat_coi", "title": "Bật còi báo động", "loai": "bat", "entities": coi})
+            hd.append({"id": "tat_coi", "title": "Tắt còi", "loai": "tat", "entities": coi, "auth": True})
+        hd.append({"id": "nguoi_nha", "title": "Người nhà, bỏ qua", "loai": "an_toan", "auth": True})
+        hd = hd[:4]
+        self.hoi[nid] = {"luc": time.time(), "quy_tac": "nut_an_ninh", "kiem": [], "hanh_dong": {h["id"]: h for h in hd},
+                         "noi_dung": item.get("message") or "", "muc": item.get("level") or "active", "khoa": item.get("entity_id") or ""}
+        self._save()
+        return [{"action": h["id"], "title": h["title"], **({"fg": True} if h["loai"] == "mo_app" else {}),
+                 **({"auth": True} if h.get("auth") else {}), **({"url": h["url"]} if h.get("url") else {})} for h in hd]
 
     # ---------- quy tắc theo sự kiện ----------
     @callback
@@ -280,12 +394,21 @@ class ChuDong:
                 and str(new.attributes.get("id") or "").startswith("hatismart_security_"):
             self._hen_vang()
 
-    async def _khan_cap(self, s, dc: str) -> None:
+    async def _khan_cap(self, s, dc: str, lan: int = 0) -> None:
         khu = self._ten_khu(self._khu(s.entity_id))
         noi = f"{self._ten(s)}{(' (' + khu + ')') if khu else ''} {DC_KHAN[dc]}"
-        await self.gui("khan_cap", lambda goi, xung: f"{_hoa_dau(goi)} ơi, KHẨN: {noi} lúc {dt_util.now():%H:%M}! "
-                       f"{_hoa_dau(goi)} kiểm tra ngay giúp {xung} nhé.",
-                       hanh_dong=[{"id": "mo", "title": "Mở app", "loai": "mo_app"}], muc="critical")
+        lai = "" if not lan else f"(Nhắc lần {lan + 1}) "
+        nid = await self.gui("khan_cap", lambda goi, xung: f"{lai}{_hoa_dau(goi)} ơi, KHẨN: {noi} lúc {dt_util.now():%H:%M}! "
+                             f"{_hoa_dau(goi)} kiểm tra ngay giúp {xung} nhé.",
+                             hanh_dong=self._nut_khan(dc), muc="critical", khoa=s.entity_id)
+        if nid and lan < 2:
+            eid = s.entity_id
+
+            async def nhac(_now=None):
+                cur = self.hass.states.get(eid)
+                if nid in self.hoi and cur is not None and cur.state == "on" and self._q("khan_cap"):
+                    await self._khan_cap(cur, dc, lan + 1)
+            async_call_later(self.hass, 180, nhac)
 
     @callback
     def _hen_vang(self) -> None:
@@ -417,7 +540,7 @@ class ChuDong:
             return "khong_can"
         return await self.gui("chua_bat_an_ninh", lambda goi, xung: f"{_hoa_dau(goi)} ơi, khuya rồi mà nhà mình chưa bật an ninh. "
                        f"{_hoa_dau(goi)} bật chế độ Ban đêm trước khi ngủ nhé.",
-                       hanh_dong=[{"id": "mo", "title": "Mở An ninh", "loai": "mo_app"},
+                       hanh_dong=[{"id": "mo", "title": "Mở An ninh", "loai": "mo_app", "url": "hatismart://home"},
                                   {"id": "giu", "title": "Để sau", "loai": "bo_qua"}], thu=thu, user_id=user_id)
 
     async def _pin_yeu(self, nguong: int, thu: bool = False, user_id: str | None = None) -> None:
@@ -468,7 +591,7 @@ class ChuDong:
         goi = quan_gia.cach_goi(p, user.name if user else "")
         loai = a.get("loai")
         if loai == "tat":
-            ids = [e for e in a.get("entities") or [] if e.split(".")[0] in TAT_DUOC]
+            ids = [e for e in a.get("entities") or [] if e.split(".")[0] in TAT_DUOC + ("siren",)]
             con = [e for e in ids if (s := self.hass.states.get(e)) and s.state not in DANG_TAT]
             if con:
                 await self.hass.services.async_call("homeassistant", "turn_off", {"entity_id": con}, blocking=False,
@@ -485,6 +608,31 @@ class ChuDong:
                 await self.gui(qid, lambda g, x: f"{_hoa_dau(x)} nhắc lại: " + noi, hanh_dong=list(h["hanh_dong"].values()), kiem=kiem)
             async_call_later(self.hass, phut * 60, nhac)
             loi = f"Dạ, {phut} phút nữa {xung} nhắc lại ạ."
+        elif loai == "dong_van":
+            ids = a.get("entities") or []
+            for e in ids:
+                dom = e.split(".")[0]
+                if dom == "valve":
+                    await self.hass.services.async_call("valve", "close_valve", {"entity_id": e}, blocking=False,
+                                                        context=Context(user_id=user.id if user else None))
+                elif dom == "switch":
+                    await self.hass.services.async_call("switch", "turn_off", {"entity_id": e}, blocking=False,
+                                                        context=Context(user_id=user.id if user else None))
+            loi = f"Dạ {xung} đã đóng van rồi ạ. {_hoa_dau(goi)} mở cửa cho thoáng và kiểm tra giúp {xung} nhé."
+        elif loai == "bat":
+            await self.hass.services.async_call("homeassistant", "turn_on", {"entity_id": a.get("entities") or []}, blocking=False,
+                                                context=Context(user_id=user.id if user else None))
+            loi = f"Dạ {xung} đã bật còi báo động rồi ạ."
+        elif loai == "an_toan":
+            nguoi = user.name if user else "Người nhà"
+            nhan = "là người nhà, không sao" if aid == "nguoi_nha" else "mọi thứ an toàn"
+            loi = "Dạ vâng, em ghi nhận rồi ạ."
+            # các tin cùng chuyện (nhắc lại) cũng coi như đã xử lý; báo các máy khác cho yên tâm
+            if h.get("khoa"):
+                for k in [k for k, v in self.hoi.items() if v.get("khoa") == h["khoa"] and v.get("quy_tac") == h["quy_tac"]]:
+                    self.hoi.pop(k, None)
+            self.hass.async_create_task(self._bao_da_xu_ly(f"{nguoi} đã kiểm tra lúc {dt_util.now():%H:%M}: {nhan}.",
+                                                           user.id if user else None))
         elif loai == "mo_app":
             loi = ""
         else:
@@ -501,6 +649,13 @@ class ChuDong:
                     break
         return 200, {"ok": True, "loi": loi, "goi": goi}
 
+    async def _bao_da_xu_ly(self, text: str, tru: str | None) -> None:
+        p = self.ho_so
+        for m in self.may_nhan(tru=tru):
+            self.hass.async_create_task(self.hass.services.async_call("notify", m["dich_vu"], {
+                "title": p.get("ten") or "Quản gia", "message": text,
+                "data": {"group": CATEGORY, "push": {"interruption-level": "active"}}}))
+
     # ---------- thử ----------
     async def thu(self, qid: str, user) -> str:
         uid = user.id if user else None
@@ -510,7 +665,12 @@ class ChuDong:
         if qid == "khan_cap":
             await self.gui("khan_cap", lambda goi, xung: f"{_hoa_dau(goi)} ơi, KHẨN: cảm biến khói phòng bếp phát hiện khói lúc "
                            f"{dt_util.now():%H:%M}! {_hoa_dau(goi)} kiểm tra ngay giúp {xung} nhé.",
-                           hanh_dong=[{"id": "mo", "title": "Mở app", "loai": "mo_app"}], muc="critical", thu=True, user_id=uid)
+                           hanh_dong=self._nut_khan("smoke"), muc="critical", thu=True, user_id=uid, khoa="thu")
+        elif qid == "nut_an_ninh":
+            dv = [m["dich_vu"] for m in self.may_nhan(uid)]
+            await self.hass.services.async_call(DOMAIN, "notify", {
+                "title": "🚨 An ninh – Tin thử", "message": f"(Tin thử) Cửa chính vừa mở lúc {dt_util.now():%H:%M}",
+                "targets": ["notify." + d for d in dv], "category": "an-ninh", "level": "time-sensitive"}, blocking=True)
         elif qid == "cua_mo_lau":
             cua = sorted(self._cua_mo(0, now), key=lambda s: s.last_changed) or \
                   [s for s in self.hass.states.async_all("binary_sensor") if s.attributes.get("device_class") in DC_CUA]
@@ -571,7 +731,7 @@ class ChuDongView(HomeAssistantView):
         if not c:
             return web.json_response({"error": "cầu chưa sẵn sàng"}, status=503)
         u = request.get("hass_user")
-        return self.json({"cai_dat": c.cai_dat, "quy_tac": QUY_TAC,
+        return self.json({"cai_dat": c.cai_dat, "quy_tac": QUY_TAC, "goi_y_tat": c.goi_y_tat(),
                           "may_nhan": [{"ten_may": m["ten_may"], "cua_toi": bool(u and m["user_id"] == u.id)} for m in c.may_nhan()]})
 
     async def post(self, request):

@@ -159,6 +159,14 @@ async def async_setup(hass: HomeAssistant) -> None:
                     base = ""
             if base:
                 pdata["image"] = await snapshot.sign_url(d, base, "n", nid)
+        # cầu ≥ 1.17: tin an ninh có nút xử lý (Xem camera, còi, người nhà) — quản gia chủ động giữ việc trả lời
+        if item.get("category") == "an-ninh":
+            from . import chu_dong
+            cd = hass.data.get(chu_dong.KEY)
+            nut = cd.nut_an_ninh(nid, item) if cd else []
+            if nut:
+                pdata["actions"] = nut
+                item.setdefault("extra", {})["nut"] = nut
         for t in data.get("targets") or []:
             dom, _, svc = str(t).partition(".")
             if dom != "notify" or not svc or not hass.services.has_service("notify", svc):
