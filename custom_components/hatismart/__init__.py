@@ -131,6 +131,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.http.register_view(notify_log.NotificationsView())
         hass.http.register_view(notify_log.NotificationImageView())
         hass.http.register_view(ai.AIChatView())
+        hass.http.register_view(ai.AISetupView())
         for view in go2rtc.VIEWS + dali.VIEWS + tep.VIEWS + quan_gia.VIEWS + chu_dong.VIEWS + hen_gio.VIEWS + spotify_link.VIEWS + may_chu.VIEWS + giong_noi.VIEWS:
             hass.http.register_view(view())
         hass.data[f"{DOMAIN}_views"] = True

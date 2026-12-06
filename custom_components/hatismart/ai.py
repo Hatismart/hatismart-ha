@@ -9,6 +9,9 @@ POST /api/hatismart/ai/chat   (xác thực HA của app)
   final (kèm toolResults): app đã tự viết câu xác nhận → cầu chỉ ghi vào lịch sử, không gọi AI (nhanh gấp đôi, 1.13.1)
   Trả về: {history: "<chuỗi JSON>", reply, toolCalls: [{id, name, input}], usage, costUSD, model, ms, remaining}
 GET  /api/hatismart/ai/chat   → {enabled, model} (app kiểm tra có dùng được không)
+GET/POST /api/hatismart/ai/cai-dat (quản trị, 1.23) → xem / đặt cổng AI: {"base_url", "key", "model"?, "daily_limit"?} hoặc {"xoa": true}
+  Nhà khách dùng CỔNG AI VĂN PHÒNG (.80): base_url = https://<tên miền cổng>/v1, key = mã nhà do cổng cấp (không phải khoá
+  Anthropic). Khoá không bao giờ trả ra ngoài.
 
 Cấu hình: file <thư mục cấu hình HA>/hatismart/ai.json (chỉ quản trị máy đọc được), ví dụ
   {"key": "sk-…", "base_url": "https://api.vilao.ai/v1", "model": "deepseek-v4.1-flash-req", "daily_limit": 200}
@@ -147,7 +150,7 @@ class AIChatView(HomeAssistantView):
         if remaining is None:
             return self.json({"error": "daily_limit"}, status_code=429)
 
-        p = _load_prompt()
+        p = await hass.async_add_executor_job(_load_prompt)
         now = body.get("now")
         user_content = (f"[Bây giờ: {now}]\n{text.strip()}" if now else text.strip()) if has_text else _tool_results(results)
         messages = [*history, {"role": "user", "content": user_content}]
@@ -200,3 +203,62 @@ class AIChatView(HomeAssistantView):
         messages.append({"role": "assistant", "content": content})
         _LOGGER.debug("AI %s: %d ms, %d lệnh", payload["model"], ms, len(calls))
         return self.json({**out, "history": json.dumps(messages, ensure_ascii=False), "reply": reply, "toolCalls": calls})
+
+
+def _write_cfg(path: str, cfg: dict | None) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if cfg is None:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+class AISetupView(HomeAssistantView):
+    """Quản trị đặt cổng AI cho nhà (cổng văn phòng Hatismart hoặc khoá riêng của showroom)."""
+    url = "/api/hatismart/ai/cai-dat"
+    name = "api:hatismart:ai_cai_dat"
+
+    @staticmethod
+    def _view(cfg: dict | None) -> dict:
+        cfg = cfg or {}
+        base = cfg.get("base_url") or ""
+        return {"co_khoa": bool(cfg.get("key")), "base_url": base, "model": cfg.get("model", ""),
+                "daily_limit": cfg.get("daily_limit"), "kieu": "van_phong" if str(cfg.get("key", "")).startswith("hsn_") else ("rieng" if cfg.get("key") else "")}
+
+    async def get(self, request):
+        u = request.get("hass_user")
+        if not (u and u.is_admin):
+            return self.json({"error": "chỉ quản trị"}, status_code=403)
+        hass = request.app["hass"]
+        cfg = await hass.async_add_executor_job(_load_cfg, hass.config.path("hatismart", "ai.json"))
+        return self.json(self._view(cfg))
+
+    async def post(self, request):
+        u = request.get("hass_user")
+        if not (u and u.is_admin):
+            return self.json({"error": "chỉ quản trị"}, status_code=403)
+        hass = request.app["hass"]
+        try:
+            body = await request.json()
+        except ValueError:
+            return self.json({"error": "dữ liệu sai"}, status_code=400)
+        path = hass.config.path("hatismart", "ai.json")
+        if body.get("xoa"):
+            await hass.async_add_executor_job(_write_cfg, path, None)
+            return self.json(self._view(None))
+        base, key = str(body.get("base_url") or "").strip().rstrip("/"), str(body.get("key") or "").strip()
+        if not base.startswith(("https://", "http://")) or not key:
+            return self.json({"error": "cần base_url (http/https) và key"}, status_code=400)
+        cfg = {"base_url": base, "key": key}
+        if body.get("model"):
+            cfg["model"] = str(body["model"])
+        if body.get("daily_limit"):
+            cfg["daily_limit"] = int(body["daily_limit"])
+        await hass.async_add_executor_job(_write_cfg, path, cfg)
+        _LOGGER.info("Cổng AI đổi bởi %s → %s", u.name, base)
+        return self.json(self._view(cfg))
