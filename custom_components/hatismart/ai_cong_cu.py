@@ -85,6 +85,51 @@ def _compact(eid: str, st, devs: dict) -> dict:
     return o
 
 
+def _fmt(v) -> str:
+    f = _num(v)
+    return (str(int(f)) if f is not None and f == int(f) else str(v)) if f is not None else str(v)
+
+
+def short_state(st) -> str:
+    """Trạng thái gọn cho cột trạng thái của <thiet_bi> (1.26): "on 80%", "cool 26°C (phòng 28°C)", "open 50%"."""
+    if st is None:
+        return "không đọc được"
+    a, out = st.attributes, [st.state]
+    b = _num(a.get("brightness"))
+    if b is not None and st.state == "on":
+        out.append(f"{round(b / 255 * 100)}%")
+    if a.get("temperature") is not None and st.entity_id.startswith("climate."):
+        out.append(f"{_fmt(a['temperature'])}°C")
+    if a.get("current_temperature") is not None:
+        out.append(f"(phòng {_fmt(a['current_temperature'])}°C)")
+    if a.get("current_position") is not None:
+        out.append(f"{_fmt(a['current_position'])}%")
+    if a.get("percentage") is not None and st.state == "on":
+        out.append(f"{_fmt(a['percentage'])}%")
+    v = _num(a.get("volume_level"))
+    if v is not None and st.entity_id.startswith("media_player."):
+        out.append(f"âm lượng {round(v * 100)}%")
+    if a.get("media_title"):
+        out.append(f"đang phát {str(a['media_title'])[:40]}")
+    if a.get("unit_of_measurement") and not st.entity_id.startswith("climate."):
+        out.append(str(a["unit_of_measurement"]))
+    return " ".join(out)
+
+
+def fresh_context(hass, context: str) -> str:
+    """Thay cột trạng thái (cột 5) của mỗi dòng thiết bị trong <thiet_bi> bằng trạng thái đọc ngay trong HA (1.26).
+    Dòng không đúng dạng giữ nguyên. Chỉ đọc."""
+    out = []
+    for line in context.splitlines():
+        parts = line.split("|")
+        eid = parts[0].strip() if parts else ""
+        if len(parts) >= 5 and _ID_RE.match(eid):
+            parts[4] = " " + short_state(hass.states.get(eid)).replace("|", "/") + " "
+            line = "|".join(parts)
+        out.append(line)
+    return "\n".join(out)
+
+
 def _dump(o) -> str:
     return json.dumps(o, ensure_ascii=False, default=str)
 

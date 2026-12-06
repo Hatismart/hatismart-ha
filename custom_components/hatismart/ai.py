@@ -10,8 +10,11 @@ POST /api/hatismart/ai/chat   (xác thực HA của app)
   Trả về: {history: "<chuỗi JSON>", reply, toolCalls: [{id, name, input}], usage, costUSD, model, ms, remaining}
   1.25: thêm "cau_chay": ["get_states", "tim_thiet_bi"] + "vai": "day_du"|"thanh_vien" → cầu tự chạy công cụ chỉ-đọc đó và
   hỏi tiếp AI (tối đa 3 lần), trả thêm cau_da_chay (số lệnh đã chạy) + them_thiet_bi [{entity_id, name}] (xem ai_cong_cu.py)
+  1.26: ai.json có "trang_thai_san": true (bật theo từng nhà, mặc định tắt) + app gửi cau_chay có get_states → cầu điền trạng
+  thái đọc ngay trong HA vào cột trạng thái của <thiet_bi> và báo AI trả lời luôn → câu hỏi trạng thái chỉ còn 1 lần gọi AI.
 GET  /api/hatismart/ai/chat   → {enabled, model} (app kiểm tra có dùng được không)
 GET/POST /api/hatismart/ai/cai-dat (quản trị, 1.23) → xem / đặt cổng AI: {"base_url", "key", "model"?, "daily_limit"?} hoặc {"xoa": true}
+  1.26: {"trang_thai_san": true|false, "effort"?: "low"|"medium"|"high"|""} (không kèm key) → chỉ đổi tuỳ chọn, giữ khoá và ai.json.cu
   1.25.1: mỗi lần đổi giữ bản trước ở ai.json.cu; {"khoi_phuc": true} đổi qua lại bản hiện tại ↔ bản cũ
   Nhà khách dùng CỔNG AI VĂN PHÒNG (.80): base_url = https://<tên miền cổng>/v1, key = mã nhà do cổng cấp (không phải khoá
   Anthropic). Khoá không bao giờ trả ra ngoài.
@@ -44,6 +47,10 @@ MAX_CONTEXT = 120 * 1024
 MAX_TOKENS = 4000
 _MAX_INNER = 3   # số lần cầu tự chạy công cụ chỉ-đọc rồi hỏi tiếp AI trong một yêu cầu
 _VN = timezone(timedelta(hours=7))
+_FRESH_NOTE = ("Cột trạng thái trong <thiet_bi> vừa được đọc trực tiếp từ máy chủ ngay lúc người dùng hỏi, không cũ. "
+               "Câu hỏi về trạng thái của thiết bị có trong danh sách (đang bật gì, nhiệt độ, rèm, cửa…) thì trả lời luôn từ đó, "
+               "không gọi get_states. Khi người dùng báo đi làm, ra ngoài, đi ngủ: xem luôn cột trạng thái rồi gọi control "
+               "turn_off (hoi_truoc = true) cho thứ nên tắt, không gọi get_states. Thiết bị không có trong danh sách thì vẫn gọi tim_thiet_bi.")
 
 _prompt: dict | None = None
 _cfg_cache: tuple[float, dict | None] = (0.0, None)
@@ -157,6 +164,11 @@ class AIChatView(HomeAssistantView):
             return self.json({"error": "daily_limit"}, status_code=429)
 
         p = await hass.async_add_executor_job(_load_prompt)
+        cau_chay = body.get("cau_chay")
+        allowed = {str(x) for x in cau_chay} & ai_cong_cu.READ_ONLY if isinstance(cau_chay, list) else set()
+        fresh = bool(cfg.get("trang_thai_san")) and "get_states" in allowed
+        if fresh:   # 1.26: trạng thái mới ngay trong danh sách → AI khỏi gọi get_states cho thiết bị đã có
+            context = ai_cong_cu.fresh_context(hass, context)
         now = body.get("now")
         user_content = (f"[Bây giờ: {now}]\n{text.strip()}" if now else text.strip()) if has_text else _tool_results(results)
         messages = [*history, {"role": "user", "content": user_content}]
@@ -167,10 +179,13 @@ class AIChatView(HomeAssistantView):
                 {"type": "text", "text": p["system"]},
                 {"type": "text", "text": _persona(request, user)},
                 {"type": "text", "text": f"<thiet_bi>\n{context}\n</thiet_bi>", "cache_control": {"type": "ephemeral"}},
+                *([{"type": "text", "text": _FRESH_NOTE}] if fresh else []),
             ],
             "tools": p["tools"],
             "messages": messages,
         }
+        if cfg.get("effort") in ("low", "medium", "high"):   # 1.26: Claude 5.x — "low" cho trò chuyện nhanh; không đặt = như cũ
+            payload["output_config"] = {"effort": cfg["effort"]}
         key = cfg["key"]
         base = (cfg.get("base_url") or "https://api.anthropic.com/v1").rstrip("/")
         headers = {"x-api-key": key, "Authorization": f"Bearer {key}", "anthropic-version": "2023-06-01",
@@ -178,8 +193,6 @@ class AIChatView(HomeAssistantView):
 
         # 1.25: app cho phép cầu tự chạy công cụ chỉ-đọc (xem trạng thái, tìm thiết bị) → hỏi tiếp AI ngay trong cầu,
         # bớt mỗi lần một vòng app ↔ cầu và khỏi tải toàn bộ trạng thái nhà về điện thoại. App cũ không gửi → như cũ.
-        cau_chay = body.get("cau_chay")
-        allowed = {str(x) for x in cau_chay} & ai_cong_cu.READ_ONLY if isinstance(cau_chay, list) else set()
         full = body.get("vai") == "day_du"
         devs = ai_cong_cu.devices_from_context(context, full) if allowed else {}
         added: list = []
@@ -236,10 +249,10 @@ class AIChatView(HomeAssistantView):
         return self.json({"error": "upstream"}, status_code=502)   # không tới đây
 
 
-def _write_cfg(path: str, cfg: dict | None) -> None:
+def _write_cfg(path: str, cfg: dict | None, keep_old: bool = True) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     # 1.25.1: giữ bản cũ để khôi phục được ({"khoi_phuc": true}) — đổi nguồn AI không làm mất khoá cũ
-    if os.path.exists(path):
+    if keep_old and os.path.exists(path):
         os.replace(path, path + ".cu")
     if cfg is None:
         if os.path.exists(path):
@@ -262,7 +275,7 @@ class AISetupView(HomeAssistantView):
         cfg = cfg or {}
         base = cfg.get("base_url") or ""
         return {"co_khoa": bool(cfg.get("key")), "base_url": base, "model": cfg.get("model", ""),
-                "daily_limit": cfg.get("daily_limit"), "kieu": "van_phong" if str(cfg.get("key", "")).startswith("hsn_") else ("rieng" if cfg.get("key") else "")}
+                "daily_limit": cfg.get("daily_limit"), "trang_thai_san": bool(cfg.get("trang_thai_san")), "effort": cfg.get("effort", ""), "kieu": "van_phong" if str(cfg.get("key", "")).startswith("hsn_") else ("rieng" if cfg.get("key") else "")}
 
     async def get(self, request):
         u = request.get("hass_user")
@@ -302,6 +315,21 @@ class AISetupView(HomeAssistantView):
                 return self.json({"error": "không có bản cũ"}, status_code=404)
             _LOGGER.info("Cổng AI khôi phục bản cũ bởi %s", u.name)
             return self.json(self._view(cfg))
+        if ("trang_thai_san" in body or "effort" in body) and not body.get("key"):   # 1.26: chỉ đổi tuỳ chọn, giữ khoá + bản cũ
+            cur = await hass.async_add_executor_job(_load_cfg, path)
+            if not cur:
+                return self.json({"error": "chưa có cổng AI"}, status_code=404)
+            cfg = dict(cur)
+            if "trang_thai_san" in body:
+                cfg["trang_thai_san"] = bool(body["trang_thai_san"])
+            if "effort" in body:
+                if body["effort"] in ("low", "medium", "high"):
+                    cfg["effort"] = body["effort"]
+                else:
+                    cfg.pop("effort", None)
+            await hass.async_add_executor_job(_write_cfg, path, cfg, False)
+            _LOGGER.info("Cổng AI: trang_thai_san=%s effort=%s bởi %s", cfg.get("trang_thai_san"), cfg.get("effort"), u.name)
+            return self.json(self._view(cfg))
         if body.get("xoa"):
             await hass.async_add_executor_job(_write_cfg, path, None)
             return self.json(self._view(None))
@@ -313,6 +341,10 @@ class AISetupView(HomeAssistantView):
             cfg["model"] = str(body["model"])
         if body.get("daily_limit"):
             cfg["daily_limit"] = int(body["daily_limit"])
+        cur = await hass.async_add_executor_job(_load_cfg, path)
+        cfg["trang_thai_san"] = bool(body["trang_thai_san"]) if "trang_thai_san" in body else bool((cur or {}).get("trang_thai_san"))
+        if (cur or {}).get("effort") and "effort" not in body:
+            cfg["effort"] = cur["effort"]
         await hass.async_add_executor_job(_write_cfg, path, cfg)
         _LOGGER.info("Cổng AI đổi bởi %s → %s", u.name, base)
         return self.json(self._view(cfg))
