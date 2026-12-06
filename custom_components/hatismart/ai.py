@@ -8,6 +8,8 @@ POST /api/hatismart/ai/chat   (xác thực HA của app)
   Body: {context, history: "<chuỗi JSON>"|"", text? | toolResults?: [{tool_use_id, content, is_error?}], now?, final?}
   final (kèm toolResults): app đã tự viết câu xác nhận → cầu chỉ ghi vào lịch sử, không gọi AI (nhanh gấp đôi, 1.13.1)
   Trả về: {history: "<chuỗi JSON>", reply, toolCalls: [{id, name, input}], usage, costUSD, model, ms, remaining}
+  1.25: thêm "cau_chay": ["get_states", "tim_thiet_bi"] + "vai": "day_du"|"thanh_vien" → cầu tự chạy công cụ chỉ-đọc đó và
+  hỏi tiếp AI (tối đa 3 lần), trả thêm cau_da_chay (số lệnh đã chạy) + them_thiet_bi [{entity_id, name}] (xem ai_cong_cu.py)
 GET  /api/hatismart/ai/chat   → {enabled, model} (app kiểm tra có dùng được không)
 GET/POST /api/hatismart/ai/cai-dat (quản trị, 1.23) → xem / đặt cổng AI: {"base_url", "key", "model"?, "daily_limit"?} hoặc {"xoa": true}
   Nhà khách dùng CỔNG AI VĂN PHÒNG (.80): base_url = https://<tên miền cổng>/v1, key = mã nhà do cổng cấp (không phải khoá
@@ -31,12 +33,15 @@ from aiohttp import ClientTimeout
 
 from homeassistant.components.http import HomeAssistantView
 
+from . import ai_cong_cu
+
 _LOGGER = logging.getLogger(__name__)
 
 _PROMPT_PATH = os.path.join(os.path.dirname(__file__), "ai_prompt.json")
 MAX_BODY = 400 * 1024
 MAX_CONTEXT = 120 * 1024
 MAX_TOKENS = 4000
+_MAX_INNER = 3   # số lần cầu tự chạy công cụ chỉ-đọc rồi hỏi tiếp AI trong một yêu cầu
 _VN = timezone(timedelta(hours=7))
 
 _prompt: dict | None = None
@@ -170,39 +175,64 @@ class AIChatView(HomeAssistantView):
         headers = {"x-api-key": key, "Authorization": f"Bearer {key}", "anthropic-version": "2023-06-01",
                    "content-type": "application/json"}
 
-        from homeassistant.helpers.aiohttp_client import async_get_clientsession
-        started = time.monotonic()
-        try:
-            async with async_get_clientsession(hass).post(f"{base}/messages", json=payload, headers=headers,
-                                                          timeout=ClientTimeout(total=60)) as r:
-                data = await r.json(content_type=None)
-                status = r.status
-        except Exception as e:  # noqa: BLE001
-            _LOGGER.warning("Gọi AI lỗi: %s", e)
-            return self.json({"error": "upstream"}, status_code=502)
-        ms = int((time.monotonic() - started) * 1000)
-        if status != 200:
-            msg = ((data or {}).get("error") or {}).get("message", "") if isinstance(data, dict) else ""
-            _LOGGER.warning("AI trả %s: %s", status, msg[:200])
-            if status in (429, 529):
-                return self.json({"error": "busy"}, status_code=503)
-            if status == 400:
-                return self.json({"error": "bad_request", "detail": msg[:200]}, status_code=400)
-            return self.json({"error": "upstream", "status": status}, status_code=502)
+        # 1.25: app cho phép cầu tự chạy công cụ chỉ-đọc (xem trạng thái, tìm thiết bị) → hỏi tiếp AI ngay trong cầu,
+        # bớt mỗi lần một vòng app ↔ cầu và khỏi tải toàn bộ trạng thái nhà về điện thoại. App cũ không gửi → như cũ.
+        cau_chay = body.get("cau_chay")
+        allowed = {str(x) for x in cau_chay} & ai_cong_cu.READ_ONLY if isinstance(cau_chay, list) else set()
+        full = body.get("vai") == "day_du"
+        devs = ai_cong_cu.devices_from_context(context, full) if allowed else {}
+        added: list = []
+        ran = 0
+        total_ms = 0
+        usage: dict = {}
 
-        content = data.get("content") or []
-        stop = data.get("stop_reason")
-        out = {"usage": data.get("usage"), "model": data.get("model"), "ms": ms, "costUSD": 0, "remaining": remaining}
-        if stop in ("refusal", "max_tokens"):
-            reply = ("Mình không làm được yêu cầu này. Bạn thử nói theo cách khác nhé." if stop == "refusal"
-                     else "Câu trả lời bị cắt giữa chừng, bạn thử hỏi ngắn hơn nhé.")
-            return self.json({**out, "history": json.dumps(history, ensure_ascii=False), "reply": reply, "toolCalls": []})
-        calls = [{"id": b.get("id"), "name": b.get("name"), "input": b.get("input") or {}}
-                 for b in content if b.get("type") == "tool_use"]
-        reply = "\n".join(b.get("text", "") for b in content if b.get("type") == "text").strip() or None
-        messages.append({"role": "assistant", "content": content})
-        _LOGGER.debug("AI %s: %d ms, %d lệnh", payload["model"], ms, len(calls))
-        return self.json({**out, "history": json.dumps(messages, ensure_ascii=False), "reply": reply, "toolCalls": calls})
+        from homeassistant.helpers.aiohttp_client import async_get_clientsession
+        sess = async_get_clientsession(hass)
+        for step in range(_MAX_INNER + 1):
+            started = time.monotonic()
+            try:
+                async with sess.post(f"{base}/messages", json=payload, headers=headers, timeout=ClientTimeout(total=60)) as r:
+                    data = await r.json(content_type=None)
+                    status = r.status
+            except Exception as e:  # noqa: BLE001
+                _LOGGER.warning("Gọi AI lỗi: %s", e)
+                return self.json({"error": "upstream"}, status_code=502)
+            ms = int((time.monotonic() - started) * 1000)
+            total_ms += ms
+            if status != 200:
+                msg = ((data or {}).get("error") or {}).get("message", "") if isinstance(data, dict) else ""
+                _LOGGER.warning("AI trả %s: %s", status, msg[:200])
+                if status in (429, 529):
+                    return self.json({"error": "busy"}, status_code=503)
+                if status == 400:
+                    return self.json({"error": "bad_request", "detail": msg[:200]}, status_code=400)
+                return self.json({"error": "upstream", "status": status}, status_code=502)
+            for k, v in (data.get("usage") or {}).items():
+                if isinstance(v, int):
+                    usage[k] = usage.get(k, 0) + v
+
+            content = data.get("content") or []
+            stop = data.get("stop_reason")
+            out = {"usage": usage, "model": data.get("model"), "ms": total_ms, "costUSD": 0, "remaining": remaining,
+                   "cau_da_chay": ran, "them_thiet_bi": added}
+            if stop in ("refusal", "max_tokens"):
+                reply = ("Mình không làm được yêu cầu này. Bạn thử nói theo cách khác nhé." if stop == "refusal"
+                         else "Câu trả lời bị cắt giữa chừng, bạn thử hỏi ngắn hơn nhé.")
+                return self.json({**out, "history": json.dumps(history, ensure_ascii=False), "reply": reply, "toolCalls": []})
+            calls = [{"id": b.get("id"), "name": b.get("name"), "input": b.get("input") or {}}
+                     for b in content if b.get("type") == "tool_use"]
+            messages.append({"role": "assistant", "content": content})
+            if calls and allowed and step < _MAX_INNER and all(c["name"] in allowed for c in calls):
+                results = [{"type": "tool_result", "tool_use_id": str(c["id"]),
+                            "content": ai_cong_cu.run(hass, c["name"], c["input"], devs, full, added)} for c in calls]
+                messages.append({"role": "user", "content": results})
+                payload["messages"] = messages
+                ran += len(calls)
+                continue
+            reply = "\n".join(b.get("text", "") for b in content if b.get("type") == "text").strip() or None
+            _LOGGER.debug("AI %s: %d ms, cầu chạy %d, trả app %d lệnh", payload["model"], total_ms, ran, len(calls))
+            return self.json({**out, "history": json.dumps(messages, ensure_ascii=False), "reply": reply, "toolCalls": calls})
+        return self.json({"error": "upstream"}, status_code=502)   # không tới đây
 
 
 def _write_cfg(path: str, cfg: dict | None) -> None:
