@@ -12,6 +12,7 @@ POST /api/hatismart/ai/chat   (xác thực HA của app)
   hỏi tiếp AI (tối đa 3 lần), trả thêm cau_da_chay (số lệnh đã chạy) + them_thiet_bi [{entity_id, name}] (xem ai_cong_cu.py)
 GET  /api/hatismart/ai/chat   → {enabled, model} (app kiểm tra có dùng được không)
 GET/POST /api/hatismart/ai/cai-dat (quản trị, 1.23) → xem / đặt cổng AI: {"base_url", "key", "model"?, "daily_limit"?} hoặc {"xoa": true}
+  1.25.1: mỗi lần đổi giữ bản trước ở ai.json.cu; {"khoi_phuc": true} đổi qua lại bản hiện tại ↔ bản cũ
   Nhà khách dùng CỔNG AI VĂN PHÒNG (.80): base_url = https://<tên miền cổng>/v1, key = mã nhà do cổng cấp (không phải khoá
   Anthropic). Khoá không bao giờ trả ra ngoài.
 
@@ -237,6 +238,9 @@ class AIChatView(HomeAssistantView):
 
 def _write_cfg(path: str, cfg: dict | None) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    # 1.25.1: giữ bản cũ để khôi phục được ({"khoi_phuc": true}) — đổi nguồn AI không làm mất khoá cũ
+    if os.path.exists(path):
+        os.replace(path, path + ".cu")
     if cfg is None:
         if os.path.exists(path):
             os.remove(path)
@@ -278,6 +282,26 @@ class AISetupView(HomeAssistantView):
         except ValueError:
             return self.json({"error": "dữ liệu sai"}, status_code=400)
         path = hass.config.path("hatismart", "ai.json")
+        if body.get("khoi_phuc"):
+            def _swap() -> dict | None:
+                old = path + ".cu"
+                if not os.path.exists(old):
+                    return None
+                tmp = path + ".doi"
+                if os.path.exists(path):
+                    os.replace(path, tmp)
+                os.replace(old, path)
+                if os.path.exists(tmp):
+                    os.replace(tmp, old)
+                global _cfg_cache
+                _cfg_cache = (0.0, None)
+                with open(path, encoding="utf-8") as f:
+                    return json.load(f)
+            cfg = await hass.async_add_executor_job(_swap)
+            if cfg is None:
+                return self.json({"error": "không có bản cũ"}, status_code=404)
+            _LOGGER.info("Cổng AI khôi phục bản cũ bởi %s", u.name)
+            return self.json(self._view(cfg))
         if body.get("xoa"):
             await hass.async_add_executor_job(_write_cfg, path, None)
             return self.json(self._view(None))
