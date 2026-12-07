@@ -19,7 +19,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 
-from . import ai, chu_dong, dali, ets, giong_noi, hen_gio, may_chu, spotify_link, go2rtc, mqtt_link, notify_log, quan_gia, snapshot, tep
+from . import ai, chu_dong, dali, ets, giong_noi, hen_gio, may_chu, nhac, spotify_link, go2rtc, mqtt_link, notify_log, quan_gia, snapshot, tep
 from .const import DOMAIN, STORAGE_KEY, VERSION
 
 _LOGGER = logging.getLogger(__name__)
@@ -132,7 +132,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.http.register_view(notify_log.NotificationImageView())
         hass.http.register_view(ai.AIChatView())
         hass.http.register_view(ai.AISetupView())
-        for view in go2rtc.VIEWS + dali.VIEWS + tep.VIEWS + quan_gia.VIEWS + chu_dong.VIEWS + hen_gio.VIEWS + spotify_link.VIEWS + may_chu.VIEWS + giong_noi.VIEWS + ets.VIEWS:
+        for view in go2rtc.VIEWS + dali.VIEWS + tep.VIEWS + quan_gia.VIEWS + chu_dong.VIEWS + hen_gio.VIEWS + spotify_link.VIEWS + nhac.VIEWS + may_chu.VIEWS + giong_noi.VIEWS + ets.VIEWS:
             hass.http.register_view(view())
         hass.data[f"{DOMAIN}_views"] = True
     return True

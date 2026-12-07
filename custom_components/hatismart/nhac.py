@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 
 from aiohttp import ClientTimeout
+from homeassistant.components.http import HomeAssistantView
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,3 +92,65 @@ async def tim(hass, inp: dict) -> str:
                 o["cua"] = it["owner"].get("display_name", "")
             out.append(o)
     return _dump(out[:12] if out else {"ket_qua": "không tìm thấy", "tu_khoa": q})
+
+
+# ── 1.28: app dùng chung (màn Kịch bản / Tự động hoá chọn nhạc Spotify; quản gia & kịch bản phát lên loa không có Spotify) ──
+def _norm(s) -> str:
+    return re.sub(r"[^0-9a-z]", "", str(s).lower())
+
+
+def ma_spotify(hass) -> bool | None:
+    """Music Assistant có nguồn Spotify đang chạy không (None = không có Music Assistant)."""
+    es = [e for e in hass.config_entries.async_entries("music_assistant") if e.state.value == "loaded"]
+    if not es:
+        return None
+    mass = getattr(getattr(es[0], "runtime_data", None), "mass", None)
+    provs = getattr(mass, "providers", None) or []
+    return any(getattr(p, "domain", "") == "spotify" and getattr(p, "available", True) for p in provs)
+
+
+def loa(hass) -> dict:
+    """Mỗi loa: nền tảng (sonos, linkplay, wiim…) + thực thể Music Assistant cùng thiết bị (nếu có).
+    Ghép theo mã thiết bị (uuid / RINCON / MAC nằm trong mã của Music Assistant), không được thì theo tên."""
+    ent, dev = er.async_get(hass), dr.async_get(hass)
+    ma, khac = [], []
+    for r in ent.entities.values():
+        if r.domain != "media_player" or r.disabled_by:
+            continue
+        d = dev.async_get(r.device_id) if r.device_id else None
+        keys = {_norm(v) for d_ in ([d] if d else []) for _, v in (*d_.identifiers, *d_.connections)}
+        st = hass.states.get(r.entity_id)
+        name = (st and st.attributes.get("friendly_name")) or r.name or r.original_name or ""
+        (ma if r.platform == "music_assistant" else khac).append((r.entity_id, r.platform, {k for k in keys if len(k) >= 8}, _norm(name)))
+    out = {}
+    for eid, plat, keys, name in khac:
+        twin = next((m for m, _, mk, _ in ma if any(k in x for k in keys for x in mk)), None) \
+            or next((m for m, _, _, mn in ma if mn and mn == name), None)
+        out[eid] = {"nen_tang": plat, "ma": twin}
+    for eid, _, _, _ in ma:
+        out[eid] = {"nen_tang": "music_assistant", "ma": eid}
+    return out
+
+
+class NhacTimView(HomeAssistantView):
+    """GET ?q=…&loai=tat_ca|bai_hat|playlist|album → danh sách {loai, ten, uri, ca_si}; chỉ đọc."""
+    url = "/api/hatismart/nhac/tim"
+    name = "api:hatismart:nhac:tim"
+
+    async def get(self, request):
+        hass = request.app["hass"]
+        q = request.query.get("q", "")
+        return self.json(json.loads(await tim(hass, {"tu_khoa": q, "loai": request.query.get("loai", "tat_ca")})))
+
+
+class NhacLoaView(HomeAssistantView):
+    """GET → {"ma_spotify": true|false|null, "loa": {entity_id: {nen_tang, ma}}}; chỉ đọc."""
+    url = "/api/hatismart/nhac/loa"
+    name = "api:hatismart:nhac:loa"
+
+    async def get(self, request):
+        hass = request.app["hass"]
+        return self.json({"spotify": available(hass), "ma_spotify": ma_spotify(hass), "loa": loa(hass)})
+
+
+VIEWS = [NhacTimView, NhacLoaView]
