@@ -61,6 +61,10 @@ class SpotifyView(HomeAssistantView):
               if s.entity_id.startswith("media_player.spotify") and s.state != "unavailable"]
         return self.json({
             "co_tich_hop": bool(e), "tai_khoan": e.title if e else "", "trang_thai": e.state.value if e else "",
+            # 1.27: mã đăng nhập Spotify hỏng (HA đang chờ đăng nhập lại / lỗi cài) → app nhắc quản trị bấm Kết nối Spotify
+            "can_dang_nhap_lai": bool(e and (e.state.value in ("setup_error", "setup_retry")
+                                             or any(f.get("context", {}).get("source") == SOURCE_REAUTH
+                                                    for f in hass.config_entries.flow.async_progress_by_handler(DOMAIN_SP)))),
             "hoat_dong": bool(e and e.state.value == "loaded" and sp),
             "loa_spotify": [{"entity_id": s.entity_id, "nguon": s.attributes.get("source_list") or []} for s in sp],
         })
@@ -82,6 +86,12 @@ class SpotifyView(HomeAssistantView):
                     hass.config_entries.flow.async_abort(f["flow_id"])
                 if es:
                     e = es[0]
+                    # HA < 2026.9.3: bước đăng nhập lại đọc e.data["id"] mà mục Spotify không có → KeyError 'id' (app báo lỗi "id";
+                    # HA tự đăng nhập lại khi mã hết hạn ban đêm cũng hỏng như vậy). Thêm "id" = mã tài khoản Spotify (unique_id);
+                    # HA mới bỏ qua khoá này. Chỉ thêm, không đổi gì khác (issue home-assistant/core#182271, PR #182290).
+                    if "id" not in e.data:
+                        hass.config_entries.async_update_entry(e, data={**e.data, "id": e.unique_id or e.title})
+                        _LOGGER.info("Spotify: thêm 'id' vào mục để đăng nhập lại chạy được trên HA cũ")
                     res = await hass.config_entries.flow.async_init(
                         DOMAIN_SP, context={"source": SOURCE_REAUTH, "entry_id": e.entry_id, "title_placeholders": {"name": e.title}},
                         data=dict(e.data))
@@ -100,8 +110,9 @@ class SpotifyView(HomeAssistantView):
                 ok = res.get("type") == "create_entry" or res.get("reason") in ("reauth_successful", "already_configured")
                 return self.json({"ok": ok, "ket_qua": res.get("reason") or res.get("type")})
         except Exception as e:  # noqa: BLE001
-            _LOGGER.warning("Spotify: %s", e)
-            return web.json_response({"error": str(e) or e.__class__.__name__}, status=400)
+            _LOGGER.warning("Spotify: %r", e)
+            msg = f"{e.__class__.__name__}: {e}" if isinstance(e, KeyError) else (str(e) or e.__class__.__name__)
+            return web.json_response({"error": msg}, status=400)
         return web.json_response({"error": "op sai"}, status=400)
 
 

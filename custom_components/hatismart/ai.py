@@ -12,9 +12,10 @@ POST /api/hatismart/ai/chat   (xác thực HA của app)
   hỏi tiếp AI (tối đa 3 lần), trả thêm cau_da_chay (số lệnh đã chạy) + them_thiet_bi [{entity_id, name}] (xem ai_cong_cu.py)
   1.26: ai.json có "trang_thai_san": true (bật theo từng nhà, mặc định tắt) + app gửi cau_chay có get_states → cầu điền trạng
   thái đọc ngay trong HA vào cột trạng thái của <thiet_bi> và báo AI trả lời luôn → câu hỏi trạng thái chỉ còn 1 lần gọi AI.
+  1.27: ai.json "nhac": true + app gửi cau_chay có "tim_nhac" + nhà có Spotify → AI có thêm công cụ tim_nhac (nhac.py).
 GET  /api/hatismart/ai/chat   → {enabled, model} (app kiểm tra có dùng được không)
 GET/POST /api/hatismart/ai/cai-dat (quản trị, 1.23) → xem / đặt cổng AI: {"base_url", "key", "model"?, "daily_limit"?} hoặc {"xoa": true}
-  1.26: {"trang_thai_san": true|false, "effort"?: "low"|"medium"|"high"|""} (không kèm key) → chỉ đổi tuỳ chọn, giữ khoá và ai.json.cu
+  1.26/1.27: {"trang_thai_san"?, "effort"?: "low"|"medium"|"high"|"", "nhac"?: true|false} (không kèm key) → chỉ đổi tuỳ chọn, giữ khoá và ai.json.cu
   1.25.1: mỗi lần đổi giữ bản trước ở ai.json.cu; {"khoi_phuc": true} đổi qua lại bản hiện tại ↔ bản cũ
   Nhà khách dùng CỔNG AI VĂN PHÒNG (.80): base_url = https://<tên miền cổng>/v1, key = mã nhà do cổng cấp (không phải khoá
   Anthropic). Khoá không bao giờ trả ra ngoài.
@@ -37,7 +38,7 @@ from aiohttp import ClientTimeout
 
 from homeassistant.components.http import HomeAssistantView
 
-from . import ai_cong_cu
+from . import ai_cong_cu, nhac
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -165,7 +166,9 @@ class AIChatView(HomeAssistantView):
 
         p = await hass.async_add_executor_job(_load_prompt)
         cau_chay = body.get("cau_chay")
-        allowed = {str(x) for x in cau_chay} & ai_cong_cu.READ_ONLY if isinstance(cau_chay, list) else set()
+        allowed = {str(x) for x in cau_chay} & (ai_cong_cu.READ_ONLY | {"tim_nhac"}) if isinstance(cau_chay, list) else set()
+        if "tim_nhac" in allowed and not (cfg.get("nhac") and nhac.available(hass)):   # 1.27: bật theo nhà, cần Spotify
+            allowed.discard("tim_nhac")
         fresh = bool(cfg.get("trang_thai_san")) and "get_states" in allowed
         if fresh:   # 1.26: trạng thái mới ngay trong danh sách → AI khỏi gọi get_states cho thiết bị đã có
             context = ai_cong_cu.fresh_context(hass, context)
@@ -180,8 +183,9 @@ class AIChatView(HomeAssistantView):
                 {"type": "text", "text": _persona(request, user)},
                 {"type": "text", "text": f"<thiet_bi>\n{context}\n</thiet_bi>", "cache_control": {"type": "ephemeral"}},
                 *([{"type": "text", "text": _FRESH_NOTE}] if fresh else []),
+                *([{"type": "text", "text": nhac.NOTE}] if "tim_nhac" in allowed else []),
             ],
-            "tools": p["tools"],
+            "tools": [*p["tools"], nhac.TOOL] if "tim_nhac" in allowed else p["tools"],
             "messages": messages,
         }
         if cfg.get("effort") in ("low", "medium", "high"):   # 1.26: Claude 5.x — "low" cho trò chuyện nhanh; không đặt = như cũ
@@ -238,7 +242,8 @@ class AIChatView(HomeAssistantView):
             messages.append({"role": "assistant", "content": content})
             if calls and allowed and step < _MAX_INNER and all(c["name"] in allowed for c in calls):
                 results = [{"type": "tool_result", "tool_use_id": str(c["id"]),
-                            "content": ai_cong_cu.run(hass, c["name"], c["input"], devs, full, added)} for c in calls]
+                            "content": (await nhac.tim(hass, c["input"])) if c["name"] == "tim_nhac"
+                            else ai_cong_cu.run(hass, c["name"], c["input"], devs, full, added)} for c in calls]
                 messages.append({"role": "user", "content": results})
                 payload["messages"] = messages
                 ran += len(calls)
@@ -275,7 +280,7 @@ class AISetupView(HomeAssistantView):
         cfg = cfg or {}
         base = cfg.get("base_url") or ""
         return {"co_khoa": bool(cfg.get("key")), "base_url": base, "model": cfg.get("model", ""),
-                "daily_limit": cfg.get("daily_limit"), "trang_thai_san": bool(cfg.get("trang_thai_san")), "effort": cfg.get("effort", ""), "kieu": "van_phong" if str(cfg.get("key", "")).startswith("hsn_") else ("rieng" if cfg.get("key") else "")}
+                "daily_limit": cfg.get("daily_limit"), "trang_thai_san": bool(cfg.get("trang_thai_san")), "effort": cfg.get("effort", ""), "nhac": bool(cfg.get("nhac")), "kieu": "van_phong" if str(cfg.get("key", "")).startswith("hsn_") else ("rieng" if cfg.get("key") else "")}
 
     async def get(self, request):
         u = request.get("hass_user")
@@ -315,20 +320,23 @@ class AISetupView(HomeAssistantView):
                 return self.json({"error": "không có bản cũ"}, status_code=404)
             _LOGGER.info("Cổng AI khôi phục bản cũ bởi %s", u.name)
             return self.json(self._view(cfg))
-        if ("trang_thai_san" in body or "effort" in body) and not body.get("key"):   # 1.26: chỉ đổi tuỳ chọn, giữ khoá + bản cũ
+        if ("trang_thai_san" in body or "effort" in body or "nhac" in body) and not body.get("key"):   # 1.26: chỉ đổi tuỳ chọn, giữ khoá + bản cũ
             cur = await hass.async_add_executor_job(_load_cfg, path)
             if not cur:
                 return self.json({"error": "chưa có cổng AI"}, status_code=404)
             cfg = dict(cur)
             if "trang_thai_san" in body:
                 cfg["trang_thai_san"] = bool(body["trang_thai_san"])
+            if "nhac" in body:
+                cfg["nhac"] = bool(body["nhac"])
             if "effort" in body:
                 if body["effort"] in ("low", "medium", "high"):
                     cfg["effort"] = body["effort"]
                 else:
                     cfg.pop("effort", None)
             await hass.async_add_executor_job(_write_cfg, path, cfg, False)
-            _LOGGER.info("Cổng AI: trang_thai_san=%s effort=%s bởi %s", cfg.get("trang_thai_san"), cfg.get("effort"), u.name)
+            _LOGGER.info("Cổng AI: trang_thai_san=%s effort=%s nhac=%s bởi %s", cfg.get("trang_thai_san"), cfg.get("effort"),
+                         cfg.get("nhac"), u.name)
             return self.json(self._view(cfg))
         if body.get("xoa"):
             await hass.async_add_executor_job(_write_cfg, path, None)
@@ -345,6 +353,7 @@ class AISetupView(HomeAssistantView):
         cfg["trang_thai_san"] = bool(body["trang_thai_san"]) if "trang_thai_san" in body else bool((cur or {}).get("trang_thai_san"))
         if (cur or {}).get("effort") and "effort" not in body:
             cfg["effort"] = cur["effort"]
+        cfg["nhac"] = bool(body["nhac"]) if "nhac" in body else bool((cur or {}).get("nhac"))
         await hass.async_add_executor_job(_write_cfg, path, cfg)
         _LOGGER.info("Cổng AI đổi bởi %s → %s", u.name, base)
         return self.json(self._view(cfg))
