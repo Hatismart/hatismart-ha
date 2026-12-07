@@ -119,12 +119,18 @@ def short_state(st) -> str:
 def fresh_context(hass, context: str) -> str:
     """Thay cột trạng thái (cột 5) của mỗi dòng thiết bị trong <thiet_bi> bằng trạng thái đọc ngay trong HA (1.26).
     Dòng không đúng dạng giữ nguyên. Chỉ đọc."""
+    from homeassistant.helpers import entity_registry as er
+    reg = er.async_get(hass)
     out = []
     for line in context.splitlines():
         parts = line.split("|")
         eid = parts[0].strip() if parts else ""
         if len(parts) >= 5 and _ID_RE.match(eid):
-            parts[4] = " " + short_state(hass.states.get(eid)).replace("|", "/") + " "
+            st = short_state(hass.states.get(eid))
+            ent = reg.async_get(eid) if eid.startswith("media_player.") else None
+            if ent and ent.platform in ("linkplay", "wiim"):   # 1.27.2: AI biết loa WiiM (tên như "Office") để dùng preset
+                st += " · loa WiiM, có preset"
+            parts[4] = " " + st.replace("|", "/") + " "
             line = "|".join(parts)
         out.append(line)
     return "\n".join(out)
