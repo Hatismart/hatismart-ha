@@ -94,7 +94,8 @@ class ViTri:
             self._doi(k, "home")
         elif su_kien == "ra":
             if p.get("trang_thai") != "not_home" and k not in self._cho:
-                self._cho[k] = async_call_later(self.hass, CHO_RA, lambda _now, k=k: self._het_cho(k))
+                # @callback: chạy trong vòng sự kiện (lambda thường bị đẩy sang luồng phụ → không cập nhật được thực thể)
+                self._cho[k] = async_call_later(self.hass, CHO_RA, callback(lambda _now, k=k: self._het_cho(k)))
         self.save()
         return {"chia_se": True, "trang_thai": p.get("trang_thai"), "cho_ra": k in self._cho}
 
@@ -119,8 +120,8 @@ class ViTri:
         async_dispatcher_send(self.hass, SIGNAL_DOI, k)
 
     async def gan_person(self, k: str, entity_id: str):
-        """Gắn thực thể vào person: person của tài khoản HA (nếu tên khớp hoặc tài khoản chỉ có một người), không thì person trùng
-        tên, không có nữa thì tạo person mới."""
+        """Gắn thực thể vào person TRÙNG TÊN (ưu tiên person của chính tài khoản HA); không có thì tạo person mới.
+        Không gắn theo tài khoản khi tên khác: nhiều nhà cả gia đình dùng chung một tài khoản HA (thử 104: gắn nhầm person.hatismart)."""
         p = self.data["nguoi"][k]
         try:
             coll = self.hass.data["person"][1]
@@ -131,9 +132,7 @@ class ViTri:
         if any(entity_id in (x.get("device_trackers") or []) for x in items):
             return
         norm = lambda s: "".join(ch for ch in (s or "").lower() if ch.isalnum())
-        cung_tk = [x for x in self.data["nguoi"].values() if x.get("user_id") == p.get("user_id")]
-        hit = next((x for x in items if p.get("user_id") and x.get("user_id") == p["user_id"]
-                    and (len(cung_tk) == 1 or norm(x.get("name")) == norm(p["ten"]))), None) \
+        hit = next((x for x in items if p.get("user_id") and x.get("user_id") == p["user_id"] and norm(x.get("name")) == norm(p["ten"])), None) \
             or next((x for x in items if norm(x.get("name")) == norm(p["ten"])), None)
         if hit:
             await coll.async_update_item(hit["id"], {"device_trackers": [*(hit.get("device_trackers") or []), entity_id]})
