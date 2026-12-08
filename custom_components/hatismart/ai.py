@@ -38,7 +38,7 @@ from aiohttp import ClientTimeout
 
 from homeassistant.components.http import HomeAssistantView
 
-from . import ai_cong_cu, nhac
+from . import ai_cong_cu, nhac, nhat_ky
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -152,9 +152,23 @@ class AIChatView(HomeAssistantView):
         if bool(has_text) == bool(has_results) or (has_text and len(text) > 2000):
             return self.json({"error": "bad_request"}, status_code=400)
 
+        # 1.29: nhật ký trên máy chủ nhà (bật theo nhà) — ghi nền, không làm chậm câu trả lời
+        nguoi = body.get("nguoiDung") if isinstance(body.get("nguoiDung"), str) else None
+        base_row = {"loai": "ai", "luc": time.time()}
+        if has_text:
+            base_row["hoi"] = text.strip()[:2000]
+        if has_results:
+            base_row["ket_qua_app"] = [{"loi": bool(r.get("is_error")), "noi_dung": str(r.get("content", ""))[:300]}
+                                       for r in results if isinstance(r, dict)][:10]
+
+        def log(**kw):
+            if cfg.get("nhat_ky"):
+                hass.async_create_task(nhat_ky.ghi(hass, user, nguoi, [{**base_row, **kw}]))
+
         # App đã tự viết câu xác nhận (mọi lệnh điều khiển thành công) → chỉ ghi vào lịch sử, không gọi AI, không trừ lượt
         final = body.get("final")
         if has_results and isinstance(final, str) and final.strip():
+            log(tra_loi=final.strip()[:500], model="local")
             msgs = [*history, {"role": "user", "content": _tool_results(results)},
                     {"role": "assistant", "content": [{"type": "text", "text": final.strip()[:500]}]}]
             return self.json({"history": json.dumps(msgs, ensure_ascii=False), "reply": final.strip()[:500], "toolCalls": [],
@@ -162,6 +176,7 @@ class AIChatView(HomeAssistantView):
 
         remaining = _take_quota(user.id if user else "?", int(cfg.get("daily_limit") or 200))
         if remaining is None:
+            log(loi="daily_limit")
             return self.json({"error": "daily_limit"}, status_code=429)
 
         p = await hass.async_add_executor_job(_load_prompt)
@@ -200,6 +215,7 @@ class AIChatView(HomeAssistantView):
         full = body.get("vai") == "day_du"
         devs = ai_cong_cu.devices_from_context(context, full) if allowed else {}
         added: list = []
+        cau_calls: list = []
         ran = 0
         total_ms = 0
         usage: dict = {}
@@ -214,12 +230,14 @@ class AIChatView(HomeAssistantView):
                     status = r.status
             except Exception as e:  # noqa: BLE001
                 _LOGGER.warning("Gọi AI lỗi: %s", e)
+                log(loi=f"upstream: {str(e)[:150]}", cau_chay=cau_calls)
                 return self.json({"error": "upstream"}, status_code=502)
             ms = int((time.monotonic() - started) * 1000)
             total_ms += ms
             if status != 200:
                 msg = ((data or {}).get("error") or {}).get("message", "") if isinstance(data, dict) else ""
                 _LOGGER.warning("AI trả %s: %s", status, msg[:200])
+                log(loi=f"{status}: {msg[:200]}", cau_chay=cau_calls, ms=total_ms)
                 if status in (429, 529):
                     return self.json({"error": "busy"}, status_code=503)
                 if status == 400:
@@ -236,6 +254,7 @@ class AIChatView(HomeAssistantView):
             if stop in ("refusal", "max_tokens"):
                 reply = ("Mình không làm được yêu cầu này. Bạn thử nói theo cách khác nhé." if stop == "refusal"
                          else "Câu trả lời bị cắt giữa chừng, bạn thử hỏi ngắn hơn nhé.")
+                log(loi=stop, tra_loi=reply, cau_chay=cau_calls, ms=total_ms, model=data.get("model"), token=usage)
                 return self.json({**out, "history": json.dumps(history, ensure_ascii=False), "reply": reply, "toolCalls": []})
             calls = [{"id": b.get("id"), "name": b.get("name"), "input": b.get("input") or {}}
                      for b in content if b.get("type") == "tool_use"]
@@ -247,9 +266,12 @@ class AIChatView(HomeAssistantView):
                 messages.append({"role": "user", "content": results})
                 payload["messages"] = messages
                 ran += len(calls)
+                cau_calls += [{"ten": c["name"], "vao": c["input"], "ra": str(r["content"])[:300]} for c, r in zip(calls, results)]
                 continue
             reply = "\n".join(b.get("text", "") for b in content if b.get("type") == "text").strip() or None
             _LOGGER.debug("AI %s: %d ms, cầu chạy %d, trả app %d lệnh", payload["model"], total_ms, ran, len(calls))
+            log(tra_loi=(reply or "")[:2000], cau_chay=cau_calls, lenh_app=[{"ten": c["name"], "vao": c["input"]} for c in calls],
+                ms=total_ms, model=data.get("model"), token=usage, buoc=step + 1)
             return self.json({**out, "history": json.dumps(messages, ensure_ascii=False), "reply": reply, "toolCalls": calls})
         return self.json({"error": "upstream"}, status_code=502)   # không tới đây
 
@@ -280,7 +302,7 @@ class AISetupView(HomeAssistantView):
         cfg = cfg or {}
         base = cfg.get("base_url") or ""
         return {"co_khoa": bool(cfg.get("key")), "base_url": base, "model": cfg.get("model", ""),
-                "daily_limit": cfg.get("daily_limit"), "trang_thai_san": bool(cfg.get("trang_thai_san")), "effort": cfg.get("effort", ""), "nhac": bool(cfg.get("nhac")), "kieu": "van_phong" if str(cfg.get("key", "")).startswith("hsn_") else ("rieng" if cfg.get("key") else "")}
+                "daily_limit": cfg.get("daily_limit"), "trang_thai_san": bool(cfg.get("trang_thai_san")), "effort": cfg.get("effort", ""), "nhac": bool(cfg.get("nhac")), "nhat_ky": bool(cfg.get("nhat_ky")), "kieu": "van_phong" if str(cfg.get("key", "")).startswith("hsn_") else ("rieng" if cfg.get("key") else "")}
 
     async def get(self, request):
         u = request.get("hass_user")
@@ -320,7 +342,7 @@ class AISetupView(HomeAssistantView):
                 return self.json({"error": "không có bản cũ"}, status_code=404)
             _LOGGER.info("Cổng AI khôi phục bản cũ bởi %s", u.name)
             return self.json(self._view(cfg))
-        if ("trang_thai_san" in body or "effort" in body or "nhac" in body) and not body.get("key"):   # 1.26: chỉ đổi tuỳ chọn, giữ khoá + bản cũ
+        if ("trang_thai_san" in body or "effort" in body or "nhac" in body or "nhat_ky" in body) and not body.get("key"):   # 1.26: chỉ đổi tuỳ chọn, giữ khoá + bản cũ
             cur = await hass.async_add_executor_job(_load_cfg, path)
             if not cur:
                 return self.json({"error": "chưa có cổng AI"}, status_code=404)
@@ -329,14 +351,16 @@ class AISetupView(HomeAssistantView):
                 cfg["trang_thai_san"] = bool(body["trang_thai_san"])
             if "nhac" in body:
                 cfg["nhac"] = bool(body["nhac"])
+            if "nhat_ky" in body:   # 1.29: lưu lịch sử chat + nhật ký trên máy chủ nhà
+                cfg["nhat_ky"] = bool(body["nhat_ky"])
             if "effort" in body:
                 if body["effort"] in ("low", "medium", "high"):
                     cfg["effort"] = body["effort"]
                 else:
                     cfg.pop("effort", None)
             await hass.async_add_executor_job(_write_cfg, path, cfg, False)
-            _LOGGER.info("Cổng AI: trang_thai_san=%s effort=%s nhac=%s bởi %s", cfg.get("trang_thai_san"), cfg.get("effort"),
-                         cfg.get("nhac"), u.name)
+            _LOGGER.info("Cổng AI: trang_thai_san=%s effort=%s nhac=%s nhat_ky=%s bởi %s", cfg.get("trang_thai_san"), cfg.get("effort"),
+                         cfg.get("nhac"), cfg.get("nhat_ky"), u.name)
             return self.json(self._view(cfg))
         if body.get("xoa"):
             await hass.async_add_executor_job(_write_cfg, path, None)
@@ -354,6 +378,7 @@ class AISetupView(HomeAssistantView):
         if (cur or {}).get("effort") and "effort" not in body:
             cfg["effort"] = cur["effort"]
         cfg["nhac"] = bool(body["nhac"]) if "nhac" in body else bool((cur or {}).get("nhac"))
+        cfg["nhat_ky"] = bool(body["nhat_ky"]) if "nhat_ky" in body else bool((cur or {}).get("nhat_ky"))
         await hass.async_add_executor_job(_write_cfg, path, cfg)
         _LOGGER.info("Cổng AI đổi bởi %s → %s", u.name, base)
         return self.json(self._view(cfg))
