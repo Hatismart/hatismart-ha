@@ -4,6 +4,7 @@ Mỗi người một sổ: khoá = tài khoản HA + tên thành viên trong app
 Thư mục /config/hatismart/nhat_ky/<khoá>/YYYY-MM.jsonl (quyền 600), tự xoá tháng cũ hơn 3 tháng.
 Hai loại dòng:
   "tin": tin hiển thị trong app (app gửi sau mỗi lượt) → xem lại lịch sử trên mọi điện thoại của người đó
+  "phan_hoi": người dùng bấm 👍 / 👎 / Hoàn tác trên một câu trả lời (1.29.1) — tín hiệu chính để tìm ca AI làm sai
   "ai":  nhật ký kỹ thuật mỗi lần gọi AI (câu hỏi, công cụ cầu tự chạy, lệnh trả app, lỗi, thời gian, token) → văn phòng phân tích
 Không ghi khoá API, không ghi danh sách thiết bị / trạng thái nhà.
 
@@ -136,6 +137,10 @@ class LichSuView(HomeAssistantView):
         except ValueError:
             return self.json({"error": "bad_request"}, status_code=400)
         rows = [x for x in (_tin(t) for t in (body.get("tin") or [])[:_MAX_TIN]) if x]
+        for f in (body.get("phan_hoi") or [])[:_MAX_TIN]:
+            if isinstance(f, dict) and f.get("tin_id") and f.get("gia_tri") in ("tot", "chua_tot", "hoan_tac", "bo"):
+                rows.append({"loai": "phan_hoi", "tin_id": str(f["tin_id"])[:40], "gia_tri": f["gia_tri"],
+                             "ghi_chu": str(f.get("ghi_chu") or "")[:300], "luc": time.time()})
         if rows:
             await ghi(hass, user, body.get("nguoi"), rows)
         return self.json({"bat": True, "da_ghi": len(rows)})

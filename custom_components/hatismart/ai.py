@@ -50,7 +50,7 @@ _MAX_INNER = 3   # số lần cầu tự chạy công cụ chỉ-đọc rồi h�
 _VN = timezone(timedelta(hours=7))
 _FRESH_NOTE = ("Cột trạng thái trong <thiet_bi> vừa được đọc trực tiếp từ máy chủ ngay lúc người dùng hỏi, không cũ. "
                "Câu hỏi về trạng thái của thiết bị có trong danh sách (đang bật gì, nhiệt độ, rèm, cửa…) thì trả lời luôn từ đó, "
-               "không gọi get_states. Khi người dùng báo đi làm, ra ngoài, đi ngủ: xem luôn cột trạng thái rồi gọi control "
+               "không gọi get_states. Khi người dùng báo đi làm, ra ngoài, đi ngủ mà nhà không có cảnh phù hợp: xem luôn cột trạng thái rồi gọi control "
                "turn_off (hoi_truoc = true) cho thứ nên tắt, không gọi get_states. Thiết bị không có trong danh sách thì vẫn gọi tim_thiet_bi.")
 
 _prompt: dict | None = None
