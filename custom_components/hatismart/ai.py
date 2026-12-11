@@ -169,7 +169,8 @@ class AIChatView(HomeAssistantView):
         final = body.get("final")
         if has_results and isinstance(final, str) and final.strip():
             log(tra_loi=final.strip()[:500], model="local")
-            msgs = [*history, {"role": "user", "content": _tool_results(results)},
+            cau_kq = history[-1].pop("_cau_kq", None) if history and isinstance(history[-1], dict) else None   # 1.31
+            msgs = [*history, {"role": "user", "content": [*(cau_kq or []), *_tool_results(results)]},
                     {"role": "assistant", "content": [{"type": "text", "text": final.strip()[:500]}]}]
             return self.json({"history": json.dumps(msgs, ensure_ascii=False), "reply": final.strip()[:500], "toolCalls": [],
                               "usage": None, "costUSD": 0, "model": "local", "ms": 0})
