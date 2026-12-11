@@ -188,19 +188,26 @@ class KyNang:
             async with async_get_clientsession(self.hass).get(f"{url}/{kenh}.json", timeout=ClientTimeout(total=20)) as r:
                 if r.status != 200:
                     self.loi = f"văn phòng trả {r.status}"
-                    return self.loi
-                raw = await r.content.read(MAX_GOI + 1)
+                    return self._bao()
+                if (r.content_length or 0) > MAX_GOI:
+                    self.loi = "gói quá lớn"
+                    return self._bao()
+                raw = b""
+                async for chunk in r.content.iter_chunked(64 * 1024):
+                    raw += chunk
+                    if len(raw) > MAX_GOI:
+                        break
         except Exception as e:  # noqa: BLE001
             self.loi = f"không tải được: {str(e)[:120]}"
-            return self.loi
+            return self._bao()
         if len(raw) > MAX_GOI:
             self.loi = "gói quá lớn"
-            return self.loi
+            return self._bao()
         try:
             ban = json.loads(raw)
         except ValueError:
             self.loi = "gói không phải JSON"
-            return self.loi
+            return self._bao()
         goi, loi = kiem(ban)
         self.luc_tai = time.time()
         if loi:
@@ -214,6 +221,11 @@ class KyNang:
         self.goi = goi
         _LOGGER.info("Đã nhận gói kỹ năng %s (kênh %s)", goi["phien_ban"], goi["kenh"])
         return f"đã cập nhật {goi['phien_ban']}"
+
+    def _bao(self) -> str:
+        self.luc_tai = time.time()
+        _LOGGER.warning("Gói kỹ năng: %s", self.loi)
+        return self.loi
 
     async def khoi_phuc(self) -> str:
         cu = self._path.replace(".json", ".cu.json")
