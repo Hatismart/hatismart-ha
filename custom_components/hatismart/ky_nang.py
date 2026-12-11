@@ -16,7 +16,8 @@ Lấy gói: ai.json "ky_nang_url" (vd http://192.168.88.80:8791/ky-nang) + "kenh
 → GET <url>/<kenh>.json mỗi 30 phút (và khi quản trị bấm tải lại). Lưu <cấu hình HA>/hatismart/ky_nang.json, bản trước ở
 ky_nang.cu.json. Chưa có gói hợp lệ → dùng lời dặn + công cụ đóng sẵn trong cầu (ai_prompt.json), như các bản trước.
 
-GET  /api/hatismart/ai/ky-nang  (mọi người dùng) → {phien_ban, kenh, nguon, luc_tai, loi, cong_cu: [{ten, chay}]}
+GET  /api/hatismart/ai/ky-nang  (mọi người dùng) → {phien_ban, kenh, nguon, luc_tai, loi, cong_cu: [{ten, chay}],
+                                   ky_nang: [{ma, ten, bieu_tuong, mo_ta, goi_y, cong_cu}]}  (nút kỹ năng trong app)
 POST /api/hatismart/ai/ky-nang  (quản trị) {"tai_lai": true} | {"khoi_phuc": true} (đổi qua lại gói hiện tại ↔ gói trước)
 """
 from __future__ import annotations
@@ -119,8 +120,16 @@ def kiem(ban: dict) -> tuple[dict | None, str | None]:
     if not tools:
         return None, "gói không có công cụ"
     ghi_chu = [str(x)[:4000] for x in (goi.get("ghi_chu") or []) if isinstance(x, str)][:10]
+    # danh sách kỹ năng để app hiện nút gợi ý (chỉ chữ, không ảnh hưởng cách chạy)
+    meta = []
+    for k in (goi.get("ky_nang") or [])[:40]:
+        if isinstance(k, dict) and isinstance(k.get("ten"), str):
+            meta.append({"ma": str(k.get("ma", ""))[:31], "ten": k["ten"][:60], "bieu_tuong": str(k.get("bieu_tuong", ""))[:8],
+                         "mo_ta": str(k.get("mo_ta", ""))[:300],
+                         "goi_y": [str(x)[:120] for x in (k.get("goi_y") or []) if isinstance(x, str)][:8],
+                         "cong_cu": [str(x) for x in (k.get("cong_cu") or []) if str(x) in seen]})
     return {"phien_ban": str(goi.get("phien_ban", "?"))[:40], "kenh": str(goi.get("kenh", ""))[:20], "system": system,
-            "ghi_chu": ghi_chu, "cong_cu": tools}, None
+            "ghi_chu": ghi_chu, "cong_cu": tools, "ky_nang": meta}, None
 
 
 class KyNang:
@@ -250,7 +259,8 @@ class KyNang:
         g = self.goi
         return {"phien_ban": g["phien_ban"] if g else None, "kenh": g["kenh"] if g else None,
                 "nguon": "van_phong" if g else "dong_san", "luc_tai": int(self.luc_tai) or None, "loi": self.loi,
-                "cong_cu": [{"ten": t["name"], "chay": t["chay"]} for t in (g["cong_cu"] if g else [])]}
+                "cong_cu": [{"ten": t["name"], "chay": t["chay"]} for t in (g["cong_cu"] if g else [])],
+                "ky_nang": (g or {}).get("ky_nang") or []}
 
 
 def get(hass) -> KyNang | None:
