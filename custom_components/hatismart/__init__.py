@@ -19,7 +19,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 
-from . import ai, chu_dong, dali, ets, giong_noi, hen_gio, may_chu, nhac, nhat_ky, spotify_link, go2rtc, mqtt_link, notify_log, quan_gia, snapshot, tep, vi_tri
+from . import ai, chu_dong, dali, ets, giong_noi, hen_gio, ky_nang, may_chu, nhac, nhat_ky, spotify_link, go2rtc, mqtt_link, notify_log, quan_gia, snapshot, tep, vi_tri
 from .const import DOMAIN, STORAGE_KEY, VERSION
 
 _LOGGER = logging.getLogger(__name__)
@@ -122,6 +122,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await chu_dong.async_setup(hass)
     await hen_gio.async_setup(hass)
     await vi_tri.async_setup(hass)                       # 1.30: ai ở nhà
+    await ky_nang.async_setup(hass)                      # 1.31: gói kỹ năng quản gia từ văn phòng
     await hass.config_entries.async_forward_entry_setups(entry, ["device_tracker"])
     if not hass.data.get(f"{DOMAIN}_views"):
         hass.http.register_view(InfoView())
@@ -134,7 +135,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.http.register_view(notify_log.NotificationImageView())
         hass.http.register_view(ai.AIChatView())
         hass.http.register_view(ai.AISetupView())
-        for view in go2rtc.VIEWS + dali.VIEWS + tep.VIEWS + quan_gia.VIEWS + chu_dong.VIEWS + hen_gio.VIEWS + spotify_link.VIEWS + nhac.VIEWS + nhat_ky.VIEWS + may_chu.VIEWS + giong_noi.VIEWS + ets.VIEWS + vi_tri.VIEWS:
+        for view in go2rtc.VIEWS + dali.VIEWS + tep.VIEWS + quan_gia.VIEWS + chu_dong.VIEWS + hen_gio.VIEWS + spotify_link.VIEWS + nhac.VIEWS + nhat_ky.VIEWS + may_chu.VIEWS + giong_noi.VIEWS + ets.VIEWS + vi_tri.VIEWS + ky_nang.VIEWS:
             hass.http.register_view(view())
         hass.data[f"{DOMAIN}_views"] = True
     return True
@@ -147,6 +148,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     notify_log.async_unload(hass)
     chu_dong.async_unload(hass)
     hen_gio.async_unload(hass)
+    ky_nang.async_unload(hass)
     return True
 
 

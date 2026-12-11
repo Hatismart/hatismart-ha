@@ -38,7 +38,7 @@ from aiohttp import ClientTimeout
 
 from homeassistant.components.http import HomeAssistantView
 
-from . import ai_cong_cu, nhac, nhat_ky
+from . import ai_cong_cu, ky_nang, nhac, nhat_ky, thao_tac
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -46,7 +46,7 @@ _PROMPT_PATH = os.path.join(os.path.dirname(__file__), "ai_prompt.json")
 MAX_BODY = 400 * 1024
 MAX_CONTEXT = 120 * 1024
 MAX_TOKENS = 4000
-_MAX_INNER = 3   # số lần cầu tự chạy công cụ chỉ-đọc rồi hỏi tiếp AI trong một yêu cầu
+_MAX_INNER = 4   # số lần cầu tự chạy công cụ (chỉ-đọc / ghi nhớ) rồi hỏi tiếp AI trong một yêu cầu; lần cuối cấm gọi công cụ
 _VN = timezone(timedelta(hours=7))
 _FRESH_NOTE = ("Cột trạng thái trong <thiet_bi> vừa được đọc trực tiếp từ máy chủ ngay lúc người dùng hỏi, không cũ. "
                "Câu hỏi về trạng thái của thiết bị có trong danh sách (đang bật gì, nhiệt độ, rèm, cửa…) thì trả lời luôn từ đó, "
@@ -181,26 +181,48 @@ class AIChatView(HomeAssistantView):
 
         p = await hass.async_add_executor_job(_load_prompt)
         cau_chay = body.get("cau_chay")
-        allowed = {str(x) for x in cau_chay} & (ai_cong_cu.READ_ONLY | {"tim_nhac"}) if isinstance(cau_chay, list) else set()
-        if "tim_nhac" in allowed and not (cfg.get("nhac") and nhac.available(hass)):   # 1.27: bật theo nhà, cần Spotify
-            allowed.discard("tim_nhac")
-        fresh = bool(cfg.get("trang_thai_san")) and "get_states" in allowed
+        nhac_ok = bool(cfg.get("nhac")) and nhac.available(hass)   # 1.27: bật theo nhà, cần Spotify
+        # 1.31: gói kỹ năng từ văn phòng (ky_nang.py) → lời dặn + công cụ; chưa có gói → bản đóng sẵn (ai_prompt.json) như trước
+        kn = ky_nang.get(hass)
+        goi = kn.goi if kn else None
+        if goi:
+            tools_goi = [t for t in goi["cong_cu"] if t["name"] != "tim_nhac" or nhac_ok]
+            cau_tools = {t["name"]: (t["thao_tac"], t["co_dinh"]) for t in tools_goi if t["chay"] == "cau"}
+            api_tools = [{"name": t["name"], "description": t["description"], "input_schema": t["input_schema"]} for t in tools_goi]
+            system_txt = goi["system"]
+            them = [*goi["ghi_chu"], *[t["loi_dan"] for t in tools_goi if t.get("loi_dan")]]
+        else:
+            allowed = {str(x) for x in cau_chay} & (ai_cong_cu.READ_ONLY | {"tim_nhac"}) if isinstance(cau_chay, list) else set()
+            if not nhac_ok:
+                allowed.discard("tim_nhac")
+            cau_tools = {n: (n, {}) for n in allowed}
+            api_tools = [*p["tools"], nhac.TOOL] if "tim_nhac" in allowed else p["tools"]
+            system_txt = p["system"]
+            them = [nhac.NOTE] if "tim_nhac" in allowed else []
+        fresh = bool(cfg.get("trang_thai_san")) and "get_states" in cau_tools
         if fresh:   # 1.26: trạng thái mới ngay trong danh sách → AI khỏi gọi get_states cho thiết bị đã có
             context = ai_cong_cu.fresh_context(hass, context)
+        nho = await thao_tac.loi_nhac(hass, user)   # 1.31: điều người dùng đã nhờ nhớ
         now = body.get("now")
         user_content = (f"[Bây giờ: {now}]\n{text.strip()}" if now else text.strip()) if has_text else _tool_results(results)
+        # 1.31: kết quả công cụ cầu đã chạy cùng lượt (cất trong lịch sử, chờ app) phải đứng đầu tin kế tiếp
+        last = history[-1] if history and isinstance(history[-1], dict) else None
+        if last and last.get("role") == "assistant" and last.get("_cau_kq"):
+            cau_kq = last.pop("_cau_kq")
+            user_content = [*cau_kq, *(user_content if isinstance(user_content, list) else [{"type": "text", "text": user_content}])]
         messages = [*history, {"role": "user", "content": user_content}]
         payload = {
             "model": cfg.get("model") or "deepseek-v4.1-flash-req",
             "max_tokens": MAX_TOKENS,
             "system": [
-                {"type": "text", "text": p["system"]},
+                {"type": "text", "text": system_txt},
                 {"type": "text", "text": _persona(request, user)},
                 {"type": "text", "text": f"<thiet_bi>\n{context}\n</thiet_bi>", "cache_control": {"type": "ephemeral"}},
                 *([{"type": "text", "text": _FRESH_NOTE}] if fresh else []),
-                *([{"type": "text", "text": nhac.NOTE}] if "tim_nhac" in allowed else []),
+                *[{"type": "text", "text": t} for t in them],
+                *([{"type": "text", "text": nho}] if nho else []),
             ],
-            "tools": [*p["tools"], nhac.TOOL] if "tim_nhac" in allowed else p["tools"],
+            "tools": api_tools,
             "messages": messages,
         }
         if cfg.get("effort") in ("low", "medium", "high"):   # 1.26: Claude 5.x — "low" cho trò chuyện nhanh; không đặt = như cũ
@@ -213,7 +235,7 @@ class AIChatView(HomeAssistantView):
         # 1.25: app cho phép cầu tự chạy công cụ chỉ-đọc (xem trạng thái, tìm thiết bị) → hỏi tiếp AI ngay trong cầu,
         # bớt mỗi lần một vòng app ↔ cầu và khỏi tải toàn bộ trạng thái nhà về điện thoại. App cũ không gửi → như cũ.
         full = body.get("vai") == "day_du"
-        devs = ai_cong_cu.devices_from_context(context, full) if allowed else {}
+        devs = ai_cong_cu.devices_from_context(context, full) if cau_tools else {}
         added: list = []
         cau_calls: list = []
         ran = 0
@@ -222,7 +244,19 @@ class AIChatView(HomeAssistantView):
 
         from homeassistant.helpers.aiohttp_client import async_get_clientsession
         sess = async_get_clientsession(hass)
+        ctx = thao_tac.Ctx(devs, full, added, user)
+
+        async def chay_cau(c) -> dict:
+            tt, co_dinh = cau_tools[c["name"]]
+            ket = await thao_tac.chay(hass, tt, {**(c["input"] or {}), **co_dinh}, ctx)
+            cau_calls.append({"ten": c["name"], "vao": c["input"], "ra": str(ket)[:300]})
+            return {"type": "tool_result", "tool_use_id": str(c["id"]), "content": ket}
+
         for step in range(_MAX_INNER + 1):
+            if step == _MAX_INNER:
+                payload["tool_choice"] = {"type": "none"}   # đã chạy đủ số vòng → buộc AI trả lời
+            payload["messages"] = [{k: v for k, v in m.items() if not k.startswith("_")} if isinstance(m, dict) else m
+                                   for m in messages]
             started = time.monotonic()
             try:
                 async with sess.post(f"{base}/messages", json=payload, headers=headers, timeout=ClientTimeout(total=60)) as r:
@@ -258,16 +292,18 @@ class AIChatView(HomeAssistantView):
                 return self.json({**out, "history": json.dumps(history, ensure_ascii=False), "reply": reply, "toolCalls": []})
             calls = [{"id": b.get("id"), "name": b.get("name"), "input": b.get("input") or {}}
                      for b in content if b.get("type") == "tool_use"]
-            messages.append({"role": "assistant", "content": content})
-            if calls and allowed and step < _MAX_INNER and all(c["name"] in allowed for c in calls):
-                results = [{"type": "tool_result", "tool_use_id": str(c["id"]),
-                            "content": (await nhac.tim(hass, c["input"])) if c["name"] == "tim_nhac"
-                            else ai_cong_cu.run(hass, c["name"], c["input"], devs, full, added)} for c in calls]
-                messages.append({"role": "user", "content": results})
-                payload["messages"] = messages
-                ran += len(calls)
-                cau_calls += [{"ten": c["name"], "vao": c["input"], "ra": str(r["content"])[:300]} for c, r in zip(calls, results)]
+            msg = {"role": "assistant", "content": content}
+            messages.append(msg)
+            cau_now = [c for c in calls if c["name"] in cau_tools]
+            app_calls = [c for c in calls if c["name"] not in cau_tools]
+            if cau_now and not app_calls and step < _MAX_INNER:
+                messages.append({"role": "user", "content": [await chay_cau(c) for c in cau_now]})
+                ran += len(cau_now)
                 continue
+            if cau_now:   # gọi lẫn với công cụ app: cầu chạy phần của mình, cất kết quả chờ app gửi kết quả phần còn lại
+                msg["_cau_kq"] = [await chay_cau(c) for c in cau_now]
+                ran += len(cau_now)
+            calls = app_calls
             reply = "\n".join(b.get("text", "") for b in content if b.get("type") == "text").strip() or None
             _LOGGER.debug("AI %s: %d ms, cầu chạy %d, trả app %d lệnh", payload["model"], total_ms, ran, len(calls))
             log(tra_loi=(reply or "")[:2000], cau_chay=cau_calls, lenh_app=[{"ten": c["name"], "vao": c["input"]} for c in calls],
@@ -302,7 +338,7 @@ class AISetupView(HomeAssistantView):
         cfg = cfg or {}
         base = cfg.get("base_url") or ""
         return {"co_khoa": bool(cfg.get("key")), "base_url": base, "model": cfg.get("model", ""),
-                "daily_limit": cfg.get("daily_limit"), "trang_thai_san": bool(cfg.get("trang_thai_san")), "effort": cfg.get("effort", ""), "nhac": bool(cfg.get("nhac")), "nhat_ky": bool(cfg.get("nhat_ky")), "kieu": "van_phong" if str(cfg.get("key", "")).startswith("hsn_") else ("rieng" if cfg.get("key") else "")}
+                "daily_limit": cfg.get("daily_limit"), "trang_thai_san": bool(cfg.get("trang_thai_san")), "effort": cfg.get("effort", ""), "nhac": bool(cfg.get("nhac")), "nhat_ky": bool(cfg.get("nhat_ky")), "ky_nang_url": cfg.get("ky_nang_url", ""), "kenh": cfg.get("kenh", "on_dinh"), "kieu": "van_phong" if str(cfg.get("key", "")).startswith("hsn_") else ("rieng" if cfg.get("key") else "")}
 
     async def get(self, request):
         u = request.get("hass_user")
@@ -342,7 +378,7 @@ class AISetupView(HomeAssistantView):
                 return self.json({"error": "không có bản cũ"}, status_code=404)
             _LOGGER.info("Cổng AI khôi phục bản cũ bởi %s", u.name)
             return self.json(self._view(cfg))
-        if ("trang_thai_san" in body or "effort" in body or "nhac" in body or "nhat_ky" in body) and not body.get("key"):   # 1.26: chỉ đổi tuỳ chọn, giữ khoá + bản cũ
+        if any(k in body for k in ("trang_thai_san", "effort", "nhac", "nhat_ky", "ky_nang_url", "kenh")) and not body.get("key"):   # 1.26: chỉ đổi tuỳ chọn, giữ khoá + bản cũ
             cur = await hass.async_add_executor_job(_load_cfg, path)
             if not cur:
                 return self.json({"error": "chưa có cổng AI"}, status_code=404)
@@ -353,12 +389,23 @@ class AISetupView(HomeAssistantView):
                 cfg["nhac"] = bool(body["nhac"])
             if "nhat_ky" in body:   # 1.29: lưu lịch sử chat + nhật ký trên máy chủ nhà
                 cfg["nhat_ky"] = bool(body["nhat_ky"])
+            if "ky_nang_url" in body:   # 1.31: nơi tải gói kỹ năng (cổng AI văn phòng), "" = tắt (dùng bản đóng sẵn)
+                url = str(body["ky_nang_url"] or "").strip().rstrip("/")
+                if url and not url.startswith(("http://", "https://")):
+                    return self.json({"error": "ky_nang_url phải là http/https"}, status_code=400)
+                cfg["ky_nang_url"] = url
+            if "kenh" in body:
+                if body["kenh"] not in ("thu", "on_dinh"):
+                    return self.json({"error": "kenh: thu | on_dinh"}, status_code=400)
+                cfg["kenh"] = body["kenh"]
             if "effort" in body:
                 if body["effort"] in ("low", "medium", "high"):
                     cfg["effort"] = body["effort"]
                 else:
                     cfg.pop("effort", None)
             await hass.async_add_executor_job(_write_cfg, path, cfg, False)
+            if ("ky_nang_url" in body or "kenh" in body) and ky_nang.get(hass):
+                await ky_nang.get(hass).tai()
             _LOGGER.info("Cổng AI: trang_thai_san=%s effort=%s nhac=%s nhat_ky=%s bởi %s", cfg.get("trang_thai_san"), cfg.get("effort"),
                          cfg.get("nhac"), cfg.get("nhat_ky"), u.name)
             return self.json(self._view(cfg))
@@ -379,6 +426,9 @@ class AISetupView(HomeAssistantView):
             cfg["effort"] = cur["effort"]
         cfg["nhac"] = bool(body["nhac"]) if "nhac" in body else bool((cur or {}).get("nhac"))
         cfg["nhat_ky"] = bool(body["nhat_ky"]) if "nhat_ky" in body else bool((cur or {}).get("nhat_ky"))
+        for k in ("ky_nang_url", "kenh"):   # 1.31: đổi cổng AI không làm mất nơi tải gói kỹ năng
+            if (cur or {}).get(k):
+                cfg[k] = cur[k]
         await hass.async_add_executor_job(_write_cfg, path, cfg)
         _LOGGER.info("Cổng AI đổi bởi %s → %s", u.name, base)
         return self.json(self._view(cfg))
