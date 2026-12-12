@@ -131,6 +131,11 @@ def kiem_cai_dat(body: dict) -> dict:
     return out
 
 
+def _goi_tu_nhien(goi: str) -> str:
+    """Cách gọi mặc định "anh/chị" (chưa đặt trong hồ sơ quản gia) → "cả nhà" cho tự nhiên."""
+    return "cả nhà" if (goi or "").replace(" ", "").lower() in ("", "anh/chị", "anhchị", "anh/chi") else goi
+
+
 def _hoa_dau(s: str) -> str:
     return s[:1].upper() + s[1:] if s else s
 
@@ -236,7 +241,12 @@ class ChuDong:
         hanh_dong = hanh_dong or []
         nut = [{"action": h["id"], "title": h["title"], **({"fg": True} if h.get("loai") == "mo_app" else {}),
                 **({"auth": True} if h.get("auth") else {}), **({"url": h["url"]} if h.get("url") else {})} for h in hanh_dong]
-        chung = noi_dung(p.get("goi_mac_dinh") or "anh/chị", xung)
+        # Gọi đúng người: mỗi máy theo hồ sơ (goi_theo_nguoi); tin chung (hộp thư / khung chat, cả nhà cùng thấy) dùng cách gọi
+        # chung của những người nhận, khác nhau hoặc chưa đặt ("anh/chị" mặc định nghe như văn mẫu) → "cả nhà"
+        may = self.may_nhan(user_id)
+        goi_may = [(m, _goi_tu_nhien(quan_gia.cach_goi(p, await self._ten_nguoi(m["user_id"])))) for m in may]
+        cac_goi = {g for _, g in goi_may}
+        chung = noi_dung(next(iter(cac_goi)) if len(cac_goi) == 1 else "cả nhà", xung)
         item = {"id": nid, "time": time.time(), "category": CATEGORY, "level": muc, "title": p.get("ten") or "Quản gia",
                 "message": ("(Tin thử) " if thu else "") + chung, "icon": "quan-gia",
                 "actions": [{"title": h["title"], "url": f"hatismart://quan-gia/{nid}/{h['id']}"} for h in hanh_dong],
@@ -252,8 +262,7 @@ class ChuDong:
         push = {"interruption-level": muc}
         if muc == "critical":
             push["sound"] = {"name": "default", "critical": 1, "volume": 1.0}
-        for m in self.may_nhan(user_id):
-            goi = quan_gia.cach_goi(p, await self._ten_nguoi(m["user_id"]))
+        for m, goi in goi_may:
             data = {"group": CATEGORY, "url": f"hatismart://inbox/{nid}", "push": push}
             if nut:
                 data["actions"] = nut
